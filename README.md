@@ -5,6 +5,11 @@
 - 要件（デザイン・機能・技術）: [docs/requirements.md](docs/requirements.md)
 - 今の段階: 試作 M0（自分の端末だけで動かす）と M1（ウィジェットのプッシュの試し打ち）
 
+## ブランチ
+
+- `develop`：開発のブランチ（GitHub の既定のブランチ）。作業はここから `feat/…`・`fix/…` を切り、PR で `develop` に入れる
+- `main`：正式に出すときだけのブランチ。App Store に出す版を `develop` から PR で入れる。ふだんの作業では触らない
+
 ## 作り方
 
 XcodeGen で Xcode のプロジェクトを作る。`Inkling.xcodeproj` は生成物なのでコミットしない。
