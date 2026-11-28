@@ -55,7 +55,7 @@ struct ReplayScreen: View {
                 let image = DrawingRenderer.photo(of: doodle.drawing, texts: doodle.meta.texts, canvasSize: doodle.meta.canvasSize, scale: 1)
                 thumbnail = Image(uiImage: image)
             }
-            .navigationTitle("投函した一枚")
+            .navigationTitle("\(doodle.meta.from)の一枚")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
