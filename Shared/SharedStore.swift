@@ -13,10 +13,13 @@ struct DoodleMeta: Codable, Sendable, Hashable {
     var canvasHeight: Double
     /// 紙の上に置いた文字（要件 F-15・T-33）。
     var texts: [TextItem] = []
+    /// どのグループの一枚か（要件 G-1）。前の形のファイルには無いので省ける。
+    var groupID: UUID?
 
     var canvasSize: CGSize { CGSize(width: canvasWidth, height: canvasHeight) }
 
-    init(id: UUID, from: String, sentAt: Date, shape: PaperShape, canvasWidth: Double, canvasHeight: Double, texts: [TextItem] = []) {
+    init(id: UUID, from: String, sentAt: Date, shape: PaperShape, canvasWidth: Double, canvasHeight: Double, texts: [TextItem] = [], groupID: UUID? = nil) {
+        self.groupID = groupID
         self.id = id
         self.from = from
         self.sentAt = sentAt
@@ -36,6 +39,7 @@ struct DoodleMeta: Codable, Sendable, Hashable {
         canvasWidth = try container.decode(Double.self, forKey: .canvasWidth)
         canvasHeight = try container.decode(Double.self, forKey: .canvasHeight)
         texts = try container.decodeIfPresent([TextItem].self, forKey: .texts) ?? []
+        groupID = try container.decodeIfPresent(UUID.self, forKey: .groupID)
     }
 
     /// VoiceOver で読む文（要件 F-17・S-4）。
@@ -51,6 +55,34 @@ struct StoredDoodle: Identifiable, Sendable {
     var meta: DoodleMeta
 
     var id: UUID { meta.id }
+}
+
+/// 一枚を1つのファイルに書くときの形。線のデータと添え書きを一緒に書く（片方だけ新しくなるのを防ぐ）。
+struct DoodleFile: Codable {
+    var meta: DoodleMeta
+    var drawing: Data
+
+    init(_ doodle: StoredDoodle) {
+        meta = doodle.meta
+        drawing = doodle.drawing.dataRepresentation()
+    }
+
+    var doodle: StoredDoodle? {
+        guard let drawing = try? PKDrawing(data: drawing) else { return nil }
+        return StoredDoodle(drawing: drawing, meta: meta)
+    }
+
+    static func encoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        return encoder
+    }
+
+    static func decoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return decoder
+    }
 }
 
 /// ウィジェットのプッシュのトークン（試し打ち M1 で Mac から送るときに使う）。
@@ -85,10 +117,7 @@ enum SharedStore {
     private static let tokenFile = "widget-push-token.json"
     private static let settingsFile = "settings.json"
 
-    private struct LatestFile: Codable {
-        var meta: DoodleMeta
-        var drawing: Data
-    }
+
 
     /// App Group の ID。Info.plist の InklingAppGroup（Config/Base.xcconfig の APP_GROUP_ID）から読む。
     static var groupID: String? {
@@ -102,17 +131,18 @@ enum SharedStore {
 
     static func saveLatest(_ doodle: StoredDoodle) throws {
         guard let directory else { throw StoreError.noContainer }
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        let file = LatestFile(meta: doodle.meta, drawing: doodle.drawing.dataRepresentation())
-        try encoder.encode(file).write(to: directory.appending(path: latestFile), options: .atomic)
+        try DoodleFile.encoder().encode(DoodleFile(doodle)).write(to: directory.appending(path: latestFile), options: .atomic)
     }
 
     static func loadLatest() -> StoredDoodle? {
-        guard let file: LatestFile = readJSON(latestFile),
-              let drawing = try? PKDrawing(data: file.drawing)
-        else { return nil }
-        return StoredDoodle(drawing: drawing, meta: file.meta)
+        let file: DoodleFile? = readJSON(latestFile)
+        return file?.doodle
+    }
+
+    /// ウィジェットの一枚を消す（最後の一枚を取り消したとき）。
+    static func clearLatest() {
+        guard let directory else { return }
+        try? FileManager.default.removeItem(at: directory.appending(path: latestFile))
     }
 
     static func saveWidgetToken(_ record: WidgetTokenRecord) {

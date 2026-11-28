@@ -199,7 +199,7 @@ final class CanvasModel: NSObject, PKCanvasViewDelegate {
     // MARK: 投函
 
     /// 投函。App Group に置き、ウィジェットを描き直させる。紙は白に戻し、描きかけも消す。
-    func post(canvasSize: CGSize) -> StoredDoodle? {
+    func post(canvasSize: CGSize, group: DoodleGroup) -> StoredDoodle? {
         let paper = CGRect(origin: .zero, size: canvasSize)
         // 紙の外にしかない線は送らない（紙の形を変えた後に、見えないまま届くのを防ぐ）。
         var drawing = canvas.drawing
@@ -218,7 +218,8 @@ final class CanvasModel: NSObject, PKCanvasViewDelegate {
                 shape: shape,
                 canvasWidth: canvasSize.width,
                 canvasHeight: canvasSize.height,
-                texts: placed
+                texts: placed,
+                groupID: group.id
             )
         )
         do {

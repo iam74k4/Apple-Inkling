@@ -85,7 +85,7 @@ struct DoodleWidgetView: View {
 
     var body: some View {
         content
-            .widgetURL(URL(string: "inkling://open"))
+            .widgetURL(URL(string: "inkling://latest"))
             .containerBackground(for: .widget) {
                 Color(uiColor: Palette.paper)
             }
