@@ -22,12 +22,17 @@ func fail(_ message: String) -> Never {
     exit(1)
 }
 
-guard let token = argument("--token"),
+guard let rawToken = argument("--token"),
       let keyID = argument("--key-id"),
       let teamID = argument("--team-id"),
       let keyPath = argument("--key")
 else {
     fail("使い方: swift scripts/send-widget-push.swift --token <トークン> --key-id <鍵の ID> --team-id <チーム ID> --key <.p8 のパス> [--bundle-id com.iam74k4.Inkling] [--production]")
+}
+// 写したときに混ざった空白や改行を取り除く。トークンは 16 進の文字だけ。
+let token = rawToken.filter { !$0.isWhitespace }
+guard !token.isEmpty, token.allSatisfy(\.isHexDigit) else {
+    fail("トークンの形が違います（16 進の文字だけにしてください）")
 }
 let bundleID = argument("--bundle-id") ?? "com.iam74k4.Inkling"
 let production = CommandLine.arguments.contains("--production")
@@ -60,7 +65,8 @@ let jwt = "\(signingInput).\(base64URL(signature.rawRepresentation))"
 
 // ウィジェットのプッシュ: apns-push-type は widgets、apns-topic は「バンドル ID + .push-type.widgets」。
 let host = production ? "api.push.apple.com" : "api.sandbox.push.apple.com"
-var request = URLRequest(url: URL(string: "https://\(host)/3/device/\(token)")!)
+guard let url = URL(string: "https://\(host)/3/device/\(token)") else { fail("送り先の URL を作れませんでした") }
+var request = URLRequest(url: url)
 request.httpMethod = "POST"
 request.setValue("bearer \(jwt)", forHTTPHeaderField: "authorization")
 request.setValue("widgets", forHTTPHeaderField: "apns-push-type")

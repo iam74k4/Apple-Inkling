@@ -4,7 +4,12 @@ import Foundation
 /// 「39 秒前」のような書き方は、ウィジェットでは描いた時点のまま止まってしまうので使わない。
 enum NoteTime {
     static func string(for date: Date, relativeTo now: Date, calendar: Calendar = .current) -> String {
-        let time = date.formatted(date: .omitted, time: .shortened)
+        // 日付の判定と文字にする時刻で、同じ暦とタイムゾーンを使う。
+        var timeStyle = Date.FormatStyle(date: .omitted, time: .shortened)
+        timeStyle.calendar = calendar
+        timeStyle.timeZone = calendar.timeZone
+        timeStyle.locale = calendar.locale ?? .autoupdatingCurrent
+        let time = date.formatted(timeStyle)
         if calendar.isDate(date, inSameDayAs: now) {
             return time
         }
@@ -12,7 +17,11 @@ enum NoteTime {
            calendar.isDate(date, inSameDayAs: yesterday) {
             return "昨日 \(time)"
         }
-        return date.formatted(.dateTime.month().day())
+        var dayStyle = Date.FormatStyle(date: .omitted, time: .omitted).month().day()
+        dayStyle.calendar = calendar
+        dayStyle.timeZone = calendar.timeZone
+        dayStyle.locale = calendar.locale ?? .autoupdatingCurrent
+        return date.formatted(dayStyle)
     }
 
     /// now の次の日付の変わり目。ウィジェットはこの時刻にも描き直す（「昨日」に変えるため）。

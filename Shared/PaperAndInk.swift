@@ -1,7 +1,6 @@
 import UIKit
 
 /// 描く紙の形。相手が置いたウィジェットの大きさに合わせる（要件 D-2）。
-/// 縦横の比は、6.3 インチの iPhone のウィジェットの寸法（小 170×170、中 364×170、大 364×382 ポイント）から取った。
 enum PaperShape: String, Codable, CaseIterable, Identifiable, Sendable {
     case small
     case medium
@@ -9,13 +8,17 @@ enum PaperShape: String, Codable, CaseIterable, Identifiable, Sendable {
 
     var id: String { rawValue }
 
-    /// 幅 ÷ 高さ。
+    /// 幅 ÷ 高さ。ウィジェットがまだ寸法を測っていないときの目安。
+    /// 6.3 インチの iPhone のウィジェット（小 170×170、中 364×170、大 364×382 ポイント）から、
+    /// 余白と添え書きを除いた「絵が入る枠」の比にしてある（WidgetLayout）。
     var aspectRatio: CGFloat {
-        switch self {
-        case .small: 1
-        case .medium: 364.0 / 170.0
-        case .large: 364.0 / 382.0
+        let size: CGSize = switch self {
+        case .small: CGSize(width: 170, height: 170)
+        case .medium: CGSize(width: 364, height: 170)
+        case .large: CGSize(width: 364, height: 382)
         }
+        let content = WidgetLayout.contentSize(for: size, accessory: false)
+        return content.width / max(content.height, 1)
     }
 
     var label: String {
@@ -29,6 +32,41 @@ enum PaperShape: String, Codable, CaseIterable, Identifiable, Sendable {
     /// 縦横の比。ウィジェットが測った実際の寸法があればそれを使い、なければ目安の比を使う（要件 D-2）。
     func aspectRatio(measured sizes: [PaperShape: WidgetSizeRecord]) -> CGFloat {
         sizes[self]?.aspectRatio ?? aspectRatio
+    }
+
+    /// 置かれているウィジェットのうち、一番大きい形（要件 D-2）。
+    static func largestMeasured(in sizes: [PaperShape: WidgetSizeRecord]) -> PaperShape? {
+        [.large, .medium, .small].first { sizes[$0] != nil }
+    }
+
+    /// 知らない値（新しい版で足した形など）は、小として読む。一枚がまるごと読めなくなるのを防ぐ。
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = PaperShape(rawValue: raw) ?? .small
+    }
+}
+
+/// ウィジェットの中の並べ方。アプリ（紙の形）とウィジェット（絵を描く枠）で同じ値を使う。
+enum WidgetLayout {
+    /// 絵のまわりの余白。
+    static let inset: CGFloat = 14
+    /// 下の添え書き（送り主と時刻）の高さ。
+    static let footer: CGFloat = 14
+    /// ロック画面の長方形の余白。
+    static let accessoryInset: CGFloat = 2
+
+    /// ウィジェットの寸法から、絵が入る枠の寸法を出す。
+    static func contentSize(for displaySize: CGSize, accessory: Bool) -> CGSize {
+        if accessory {
+            return CGSize(
+                width: max(displaySize.width - accessoryInset * 2, 1),
+                height: max(displaySize.height - accessoryInset * 2, 1)
+            )
+        }
+        return CGSize(
+            width: max(displaySize.width - inset * 2, 1),
+            height: max(displaySize.height - inset * 2 - footer, 1)
+        )
     }
 }
 
@@ -62,6 +100,12 @@ enum InkColor: String, Codable, CaseIterable, Identifiable, Sendable {
         case .moegi: UIColor(hex: 0x5E8B2E)
         case .kohaku: UIColor(hex: 0xC98A12)
         }
+    }
+
+    /// 知らない値（新しい版で足した色など）は、墨として読む。一枚がまるごと読めなくなるのを防ぐ。
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = InkColor(rawValue: raw) ?? .sumi
     }
 
     /// 色を選ぶ丸に使う色。暗い表示では、紙の上で実際に見える色に寄せる。

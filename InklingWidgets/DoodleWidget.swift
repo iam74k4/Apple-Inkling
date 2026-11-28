@@ -58,17 +58,11 @@ struct DoodleProvider: TimelineProvider {
 
     private func makeEntry(at date: Date, in context: Context) -> DoodleEntry {
         guard let stored = SharedStore.loadLatest() else { return .empty(at: date) }
-        let isAccessory = context.family == .accessoryRectangular
-        let inset: CGFloat = isAccessory ? 2 : 14
-        let footer: CGFloat = isAccessory ? 0 : 14
-        let target = CGSize(
-            width: max(context.displaySize.width - inset * 2, 1),
-            height: max(context.displaySize.height - inset * 2 - footer, 1)
-        )
+        let target = WidgetLayout.contentSize(for: context.displaySize, accessory: context.family == .accessoryRectangular)
         return DoodleEntry(date: date, doodle: stored, target: target, hideWhenLocked: SharedStore.settings().hideWhenLocked)
     }
 
-    /// 置かれた大きさの実際の寸法を書いておく。紙の形をそれに合わせる（要件 D-2・T-30）。
+    /// 置かれた大きさの「絵が入る枠」の寸法を書いておく。紙の形をそれに合わせる（要件 D-2・T-30）。
     private func recordSize(in context: Context) {
         let shape: PaperShape? = switch context.family {
         case .systemSmall: .small
@@ -77,7 +71,7 @@ struct DoodleProvider: TimelineProvider {
         default: nil
         }
         if let shape {
-            SharedStore.recordWidgetSize(context.displaySize, for: shape)
+            SharedStore.recordWidgetSize(WidgetLayout.contentSize(for: context.displaySize, accessory: false), for: shape)
         }
     }
 }
@@ -101,16 +95,17 @@ struct DoodleWidgetView: View {
     private var content: some View {
         if let doodle = entry.doodle {
             let image = render(doodle)
-            let label = "\(doodle.meta.from) からの落書き、\(NoteTime.string(for: doodle.meta.sentAt, relativeTo: entry.date))"
+            let label = doodle.meta.accessibilityText(relativeTo: entry.date)
             if family == .accessoryRectangular {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFit()
-                    .padding(2)
+                    .padding(WidgetLayout.accessoryInset)
                     .privacySensitive(entry.hideWhenLocked)
                     .accessibilityLabel(label)
             } else {
-                VStack(spacing: 2) {
+                // 絵の枠と添え書きの高さは WidgetLayout と同じにする（アプリの紙の形がこの枠に合うように）。
+                VStack(spacing: 0) {
                     Image(uiImage: image)
                         .resizable()
                         .widgetAccentedRenderingMode(.accented)
@@ -124,8 +119,9 @@ struct DoodleWidgetView: View {
                             .lineLimit(1)
                         Spacer(minLength: 0)
                     }
+                    .frame(height: WidgetLayout.footer, alignment: .bottom)
                 }
-                .padding(14)
+                .padding(WidgetLayout.inset)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(label)
             }
@@ -142,6 +138,7 @@ struct DoodleWidgetView: View {
             else { .light }
         return DrawingRenderer.image(
             of: doodle.drawing,
+            texts: doodle.meta.texts,
             canvasSize: doodle.meta.canvasSize,
             fitting: entry.target,
             displayScale: displayScale,
