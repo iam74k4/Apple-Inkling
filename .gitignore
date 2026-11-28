@@ -1,0 +1,29 @@
+# XcodeGen 生成物（project.yml から再生成する）
+Inkling.xcodeproj/
+
+# Xcode
+build/
+DerivedData/
+xcuserdata/
+*.xcworkspace/xcuserdata/
+*.ipa
+*.xcarchive
+*.dSYM.zip
+*.dSYM
+
+# SwiftPM
+.build/
+.swiftpm/
+
+# 手元だけの設定（署名チームの差し替えや秘密の値）。絶対にコミットしない
+Config/Secrets.xcconfig
+
+# APNs の鍵と証明書・プロビジョニングプロファイル。絶対にコミットしない
+*.p8
+*.p12
+*.cer
+*.mobileprovision
+*.provisionprofile
+
+# macOS
+.DS_Store

@@ -1,0 +1,24 @@
+// 共通設定（Debug / Release 共通）。project.yml の configFiles から読み込む。
+// Bundle ID の接頭辞はほかのアプリ（com.iam74k4.SaifuLog など）と揃える。
+ORG_PREFIX = com.iam74k4
+APP_BUNDLE_ID = $(ORG_PREFIX).Inkling
+
+// アプリとウィジェットが最新の一枚を受け渡す共有の領域。Info.plist の InklingAppGroup からコードに渡す（ID を二か所に書かない）。
+APP_GROUP_ID = group.$(APP_BUNDLE_ID)
+
+MARKETING_VERSION = 0.1.0
+CURRENT_PROJECT_VERSION = 1
+
+// 署名。自分のチームで実機に入れるときは、下の Secrets.xcconfig で上書きする（project.yml は触らない）。
+DEVELOPMENT_TEAM = NL9ZXK2SGR
+CODE_SIGN_STYLE = Automatic
+
+SWIFT_VERSION = 6.0
+SWIFT_STRICT_CONCURRENCY = complete
+
+// 最初の版は iPhone だけ。ウィジェットのプッシュ（WidgetPushHandler）が iOS 26 からのため、下限は 26.0。
+TARGETED_DEVICE_FAMILY = 1
+IPHONEOS_DEPLOYMENT_TARGET = 26.0
+
+// 手元だけの設定（署名チームの差し替えなど）。.gitignore 済みで、無くてもビルドできる。
+#include? "Secrets.xcconfig"

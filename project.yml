@@ -1,0 +1,84 @@
+# XcodeGen 定義。`xcodegen generate` で Inkling.xcodeproj を生成する。
+# xcodeproj は生成物なのでコミットしない。設定はここと Config/Base.xcconfig に書く。
+name: Inkling
+options:
+  bundleIdPrefix: com.iam74k4
+  deploymentTarget:
+    iOS: "26.0"
+  developmentLanguage: ja
+  xcodeVersion: "27.0"
+  generateEmptyDirectories: true
+
+configFiles:
+  Debug: Config/Base.xcconfig
+  Release: Config/Base.xcconfig
+
+targets:
+  # iPhone アプリ。描く・投函する・届いた一枚を再生する。
+  Inkling:
+    type: application
+    platform: iOS
+    sources:
+      - path: Inkling
+        excludes:
+          - "Info.plist"
+      - path: Inkling/Info.plist
+        buildPhase: none
+      # アプリとウィジェットの両方に入れるファイル（App Group の保存・紙の形・インク・描き出し）。
+      - path: Shared
+    dependencies:
+      - target: InklingWidgets
+    # aps-environment: ウィジェットのプッシュ（WidgetPushHandler）と、後で入れる通知のため。
+    # application-groups: ウィジェット（別のプロセス）に最新の一枚を渡す共有の領域。ID は Config/Base.xcconfig の APP_GROUP_ID。
+    entitlements:
+      path: Inkling/Inkling.entitlements
+      properties:
+        aps-environment: development
+        com.apple.security.application-groups:
+          - $(APP_GROUP_ID)
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(APP_BUNDLE_ID)
+        PRODUCT_NAME: Inkling
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: Inkling/Info.plist
+        INFOPLIST_KEY_CFBundleDisplayName: Inkling
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.social-networking
+        INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
+        # 「画像で保存」（共有のシートの「画像を保存」）で写真に足すため（要件 F-11）。読むことはしない。
+        INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: 落書きを画像として写真に保存するために使います。写真を読むことはありません。
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        LOCALIZATION_PREFERS_STRING_CATALOGS: YES
+        SWIFT_EMIT_LOC_STRINGS: YES
+        ENABLE_PREVIEWS: YES
+
+  # ホーム画面・ロック画面・StandBy のウィジェット。App Group の最新の一枚を、その場で絵にして出す。
+  InklingWidgets:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: InklingWidgets
+        excludes:
+          - "Info.plist"
+      - path: InklingWidgets/Info.plist
+        buildPhase: none
+      - path: Shared
+    entitlements:
+      path: InklingWidgets/InklingWidgets.entitlements
+      properties:
+        aps-environment: development
+        com.apple.security.application-groups:
+          - $(APP_GROUP_ID)
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(APP_BUNDLE_ID).Widgets
+        PRODUCT_NAME: InklingWidgets
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: InklingWidgets/Info.plist
+        INFOPLIST_KEY_CFBundleDisplayName: Inkling
+        LOCALIZATION_PREFERS_STRING_CATALOGS: YES
+        SWIFT_EMIT_LOC_STRINGS: YES
+        SKIP_INSTALL: YES
