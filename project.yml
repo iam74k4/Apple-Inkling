@@ -28,6 +28,9 @@ targets:
       - path: Shared
     dependencies:
       - target: InklingWidgets
+    scheme:
+      testTargets:
+        - InklingTests
     # aps-environment: ウィジェットのプッシュ（WidgetPushHandler）と、後で入れる通知のため。
     # application-groups: ウィジェット（別のプロセス）に最新の一枚を渡す共有の領域。ID は Config/Base.xcconfig の APP_GROUP_ID。
     entitlements:
@@ -82,3 +85,17 @@ targets:
         LOCALIZATION_PREFERS_STRING_CATALOGS: YES
         SWIFT_EMIT_LOC_STRINGS: YES
         SKIP_INSTALL: YES
+
+  # 端末や画面に頼らない部分のテスト（時刻の書き方・再生の時刻・文字の枠・保存したデータの読み込み）。
+  # アプリの中で動かし、@testable import Inkling で共有のファイル（Shared/）も読む。
+  InklingTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: InklingTests
+    dependencies:
+      - target: Inkling
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(APP_BUNDLE_ID).Tests
+        GENERATE_INFOPLIST_FILE: YES

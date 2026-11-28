@@ -4,6 +4,7 @@ import Foundation
 struct Draft: Codable {
     var drawing: Data
     var shape: PaperShape
+    var texts: [TextItem]?
 }
 
 enum DraftStore {

@@ -11,8 +11,39 @@ struct DoodleMeta: Codable, Sendable, Hashable {
     /// 描いたときの紙の大きさ（ポイント）。ウィジェットの大きさに合わせて縮めるときの元にする。
     var canvasWidth: Double
     var canvasHeight: Double
+    /// 紙の上に置いた文字（要件 F-15・T-33）。
+    var texts: [TextItem] = []
 
     var canvasSize: CGSize { CGSize(width: canvasWidth, height: canvasHeight) }
+
+    init(id: UUID, from: String, sentAt: Date, shape: PaperShape, canvasWidth: Double, canvasHeight: Double, texts: [TextItem] = []) {
+        self.id = id
+        self.from = from
+        self.sentAt = sentAt
+        self.shape = shape
+        self.canvasWidth = canvasWidth
+        self.canvasHeight = canvasHeight
+        self.texts = texts
+    }
+
+    /// 文字の欄が無い前の形のファイルも読めるようにする。
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        from = try container.decode(String.self, forKey: .from)
+        sentAt = try container.decode(Date.self, forKey: .sentAt)
+        shape = try container.decode(PaperShape.self, forKey: .shape)
+        canvasWidth = try container.decode(Double.self, forKey: .canvasWidth)
+        canvasHeight = try container.decode(Double.self, forKey: .canvasHeight)
+        texts = try container.decodeIfPresent([TextItem].self, forKey: .texts) ?? []
+    }
+
+    /// VoiceOver で読む文（要件 F-17・S-4）。
+    func accessibilityText(relativeTo now: Date) -> String {
+        let time = NoteTime.string(for: sentAt, relativeTo: now)
+        let words = texts.map(\.text).joined(separator: "、")
+        return words.isEmpty ? "\(from) からの落書き、\(time)" : "\(from) からの落書き「\(words)」、\(time)"
+    }
 }
 
 struct StoredDoodle: Identifiable, Sendable {
@@ -29,7 +60,8 @@ struct WidgetTokenRecord: Codable, Sendable {
     var updatedAt: Date
 }
 
-/// ウィジェットが測った、置かれた大きさごとの実際の寸法（要件 D-2・T-30）。機種によって縦横の比が違う。
+/// ウィジェットが測った、置かれた大きさごとの「絵が入る枠」の寸法（要件 D-2・T-30）。
+/// ウィジェットの外寸ではなく、余白と添え書きを除いた枠（WidgetLayout.contentSize）。機種によって縦横の比が違う。
 struct WidgetSizeRecord: Codable, Sendable {
     var width: Double
     var height: Double
@@ -47,11 +79,16 @@ struct SharedSettings: Codable, Sendable {
 /// 拡張とウィジェットはデータベースを開かず、ここの小さなファイルだけを読み書きする（要件 T-26）。
 /// 試作（M0）では最新の1枚だけを置く。iCloud の共有は M2 で足す（要件 T-2）。
 enum SharedStore {
-    private static let drawingFile = "latest.drawing"
-    private static let metaFile = "latest.json"
+    /// 最新の一枚。線のデータと添え書きを1つのファイルにまとめる（書いている途中にウィジェットが読んでも、
+    /// 新しい線と古い添え書きを組み合わせないように）。
+    private static let latestFile = "latest-doodle.json"
     private static let tokenFile = "widget-push-token.json"
-    private static let sizesFile = "widget-sizes.json"
     private static let settingsFile = "settings.json"
+
+    private struct LatestFile: Codable {
+        var meta: DoodleMeta
+        var drawing: Data
+    }
 
     /// App Group の ID。Info.plist の InklingAppGroup（Config/Base.xcconfig の APP_GROUP_ID）から読む。
     static var groupID: String? {
@@ -67,22 +104,15 @@ enum SharedStore {
         guard let directory else { throw StoreError.noContainer }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        try doodle.drawing.dataRepresentation()
-            .write(to: directory.appending(path: drawingFile), options: .atomic)
-        try encoder.encode(doodle.meta)
-            .write(to: directory.appending(path: metaFile), options: .atomic)
+        let file = LatestFile(meta: doodle.meta, drawing: doodle.drawing.dataRepresentation())
+        try encoder.encode(file).write(to: directory.appending(path: latestFile), options: .atomic)
     }
 
     static func loadLatest() -> StoredDoodle? {
-        guard let directory,
-              let drawingData = try? Data(contentsOf: directory.appending(path: drawingFile)),
-              let metaData = try? Data(contentsOf: directory.appending(path: metaFile)),
-              let drawing = try? PKDrawing(data: drawingData)
+        guard let file: LatestFile = readJSON(latestFile),
+              let drawing = try? PKDrawing(data: file.drawing)
         else { return nil }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        guard let meta = try? decoder.decode(DoodleMeta.self, from: metaData) else { return nil }
-        return StoredDoodle(drawing: drawing, meta: meta)
+        return StoredDoodle(drawing: drawing, meta: file.meta)
     }
 
     static func saveWidgetToken(_ record: WidgetTokenRecord) {
@@ -104,22 +134,25 @@ enum SharedStore {
     // MARK: ウィジェットの寸法
 
     static func widgetSizes() -> [PaperShape: WidgetSizeRecord] {
-        guard let raw: [String: WidgetSizeRecord] = readJSON(sizesFile) else { return [:] }
         var result: [PaperShape: WidgetSizeRecord] = [:]
-        for (key, value) in raw {
-            if let shape = PaperShape(rawValue: key) { result[shape] = value }
+        for shape in PaperShape.allCases {
+            if let record: WidgetSizeRecord = readJSON(sizeFile(shape)) { result[shape] = record }
         }
         return result
     }
 
     /// ウィジェットが getTimeline のたびに呼ぶ。寸法が変わったときだけ書く。
+    /// 大きさごとに別のファイルにして、置いてある小・中・大が同時に書いても消し合わないようにする。
     static func recordWidgetSize(_ size: CGSize, for shape: PaperShape) {
         guard size.width > 0, size.height > 0 else { return }
-        var raw: [String: WidgetSizeRecord] = readJSON(sizesFile) ?? [:]
         let record = WidgetSizeRecord(width: size.width, height: size.height)
-        if let current = raw[shape.rawValue], current.width == record.width, current.height == record.height { return }
-        raw[shape.rawValue] = record
-        writeJSON(raw, to: sizesFile)
+        if let current: WidgetSizeRecord = readJSON(sizeFile(shape)),
+           current.width == record.width, current.height == record.height { return }
+        writeJSON(record, to: sizeFile(shape))
+    }
+
+    private static func sizeFile(_ shape: PaperShape) -> String {
+        "widget-content-size-\(shape.rawValue).json"
     }
 
     // MARK: 設定
