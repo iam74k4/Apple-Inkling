@@ -24,6 +24,9 @@ struct CloudGroup: Codable, Identifiable, Hashable, Sendable {
         /// WidgetPlacement の rawValue ごとの、いま置いているウィジェットの絵が入る枠。
         var widgetSizes: [String: WidgetSizeRecord] = [:]
         var updatedAt: Date
+        /// 朝の時刻（0 時からの分）と端末のタイムゾーン（要件 F-21）。前の版の端末には無い。
+        var morningMinutes: Int? = nil
+        var timeZone: String? = nil
     }
 
     init(id: UUID, kind: GroupKind, ownerName: String, createdAt: Date) {
@@ -66,6 +69,14 @@ struct CloudGroup: Codable, Identifiable, Hashable, Sendable {
         return result
     }
 
+    /// 相手に「朝に届ける」ときの時刻（要件 F-21）。相手が決めた朝の時刻を、相手の土地の時刻で数える。
+    /// 相手の端末がまだ知らせていなければ、7:00 をこの端末の時刻で数える。
+    func partnerMorning(me: String?, after now: Date) -> Date {
+        let partner = partner(me: me)
+        let timeZone = partner?.timeZone.flatMap(TimeZone.init(identifier:)) ?? .current
+        return NoteTime.nextMorning(after: now, minutes: partner?.morningMinutes ?? NoteTime.defaultMorningMinutes, in: timeZone)
+    }
+
     mutating func upsert(_ member: Member) {
         if let index = members.firstIndex(where: { $0.id == member.id }) {
             // 同じ人の別の端末から古い記録が届いても、新しいほうを残す。
@@ -106,15 +117,6 @@ struct GroupStore: Sendable {
     func save(_ groups: [CloudGroup]) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try DoodleFile.encoder().encode(groups).write(to: url, options: .atomic)
-    }
-}
-
-/// 1件ずつ読み、読めないものは nil にする。
-struct Lenient<Value: Decodable>: Decodable {
-    let value: Value?
-
-    init(from decoder: Decoder) throws {
-        value = try? Value(from: decoder)
     }
 }
 

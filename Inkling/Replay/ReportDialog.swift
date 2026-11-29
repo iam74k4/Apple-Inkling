@@ -1,0 +1,76 @@
+import SwiftUI
+
+extension View {
+    /// 相手の一枚を通報する確かめ（要件 F-9・T-19）。通報だけか、通報して解除する（ブロックを兼ねる）かを選べる。
+    /// onFinish には、解除したかどうかを渡す。
+    func reportDialog(for doodle: Binding<StoredDoodle?>, onFinish: @escaping (_ left: Bool) -> Void = { _ in }) -> some View {
+        modifier(ReportDialog(doodle: doodle, onFinish: onFinish))
+    }
+}
+
+private struct ReportDialog: ViewModifier {
+    @Binding var doodle: StoredDoodle?
+    var onFinish: (Bool) -> Void
+    @Environment(AppModel.self) private var app
+    /// 通報の結果の知らせ。
+    @State private var result: String?
+    @State private var leftAfterReport = false
+
+    func body(content: Content) -> some View {
+        content
+            .confirmationDialog(
+                "この絵を通報しますか？",
+                isPresented: Binding(get: { doodle != nil }, set: { if !$0 { doodle = nil } }),
+                titleVisibility: .visible,
+                presenting: doodle
+            ) { doodle in
+                Button("通報する", role: .destructive) { send(doodle, leave: false) }
+                Button("通報して解除する", role: .destructive) { send(doodle, leave: true) }
+                Button("やめる", role: .cancel) {}
+            } message: { _ in
+                Text("絵が運営に送られます。解除すると、ふたりの絵はすべて消えます。")
+            }
+            .alert(
+                result ?? "",
+                isPresented: Binding(get: { result != nil }, set: { if !$0 { finish() } })
+            ) {
+                Button("OK") { finish() }
+            }
+    }
+
+    private func send(_ doodle: StoredDoodle, leave: Bool) {
+        // 運営が見る画像は、写真に保存するときと同じ描き方にする（紙の色を敷き、文字も描く）。
+        let image = DrawingRenderer.photo(of: doodle.drawing, texts: doodle.meta.texts, canvasSize: doodle.meta.canvasSize, scale: 2)
+        guard let data = image.pngData() else {
+            result = "通報できませんでした。もう一度試してください。"
+            return
+        }
+        Task {
+            do {
+                try await CloudSync.shared.report(doodle, image: data)
+            } catch {
+                result = "通報できませんでした。\(error.localizedDescription)"
+                return
+            }
+            guard leave, let groupID = doodle.meta.groupID else {
+                result = "通報しました。"
+                return
+            }
+            do {
+                try await CloudSync.shared.leave(groupID)
+                leftAfterReport = true
+                await app.reload()
+                result = "通報して、解除しました。"
+            } catch {
+                result = "通報しました。解除はできませんでした。\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func finish() {
+        result = nil
+        let left = leftAfterReport
+        leftAfterReport = false
+        onFinish(left)
+    }
+}

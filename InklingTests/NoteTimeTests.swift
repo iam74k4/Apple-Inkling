@@ -35,4 +35,25 @@ struct NoteTimeTests {
     @Test func 次の日付の変わり目() {
         #expect(NoteTime.nextMidnight(after: date(29, 23, 59), calendar: calendar) == date(30, 0, 0))
     }
+
+    @Test func これから届く時刻は今日_明日_月日の順に書く() {
+        // 要件 F-21：送った側の並びに「7:00 に届く」と出す。
+        #expect(NoteTime.upcoming(date(29, 23, 0), relativeTo: date(29, 22, 0), calendar: calendar) == "23:00")
+        #expect(NoteTime.upcoming(date(30, 7, 0), relativeTo: date(29, 22, 0), calendar: calendar) == "明日 7:00")
+        let december = calendar.date(from: DateComponents(year: 2026, month: 12, day: 2, hour: 7))!
+        #expect(NoteTime.upcoming(december, relativeTo: date(29, 22, 0), calendar: calendar) == "12月2日 7:00")
+    }
+
+    @Test func 朝の時刻は届け先の土地で数える() {
+        let tokyo = TimeZone(identifier: "Asia/Tokyo")!
+        // 日本時間 22:00 に送ると、次の朝 7:00（日本時間）に届く。
+        #expect(NoteTime.nextMorning(after: date(29, 22, 0), minutes: 7 * 60, in: tokyo) == date(30, 7, 0))
+        // 日付が変わった後の 5:00 なら、その日の 7:00。
+        #expect(NoteTime.nextMorning(after: date(30, 5, 0), minutes: 7 * 60, in: tokyo) == date(30, 7, 0))
+        // 届け先がロンドンなら、ロンドンの 7:00（冬は日本時間の 16:00）。
+        let london = TimeZone(identifier: "Europe/London")!
+        #expect(NoteTime.nextMorning(after: date(29, 22, 0), minutes: 7 * 60, in: london) == date(30, 16, 0))
+        // 変な値は1日の中に収める。
+        #expect(NoteTime.nextMorning(after: date(29, 22, 0), minutes: 99_999, in: tokyo) == date(29, 23, 59))
+    }
 }

@@ -2,11 +2,13 @@ import CloudKit
 import Foundation
 import PencilKit
 
-/// iCloud の記録の形（要件 T-3）。一枚は Doodle、メンバーの端末は Device。Reaction（スタンプ）は後で足す。
-/// 知らない値があっても既定の値で読む（要件 T-34）。
+/// iCloud の記録の形（要件 T-3）。一枚は Doodle、メンバーの端末は Device、返事は Reaction（ReactionRecord）。
+/// 通報は公開のデータベースの Report（要件 T-19）。知らない値があっても既定の値で読む（要件 T-34）。
 enum CloudRecords {
     static let doodleType = "Doodle"
     static let deviceType = "Device"
+    static let reactionType = ReactionRecord.type
+    static let reportType = "Report"
     private static let devicePrefix = "device."
 
     enum DoodleField {
@@ -18,6 +20,8 @@ enum CloudRecords {
         static let canvasHeight = "canvasHeight"
         static let texts = "texts"
         static let drawing = "drawing"
+        /// 届ける時刻（要件 F-21・T-38）。すぐ送った一枚には無い。
+        static let deliverAt = "deliverAt"
     }
 
     enum DeviceField {
@@ -25,6 +29,17 @@ enum CloudRecords {
         static let displayName = "displayName"
         static let widgetSizes = "widgetSizes"
         static let updatedAt = "updatedAt"
+        /// 朝の時刻（0 時からの分）と、端末のタイムゾーン。朝に届く手紙の時刻を、届け先の土地で数える（要件 F-21）。
+        static let morningMinutes = "morningMinutes"
+        static let timeZone = "timeZone"
+    }
+
+    /// 通報（要件 F-9・T-19）。集めるのは、その絵の画像と、描いた人と一枚の ID だけ（要件 T-28）。
+    enum ReportField {
+        static let image = "image"
+        static let reportedID = "reportedID"
+        static let doodleID = "doodleID"
+        static let drawnAt = "drawnAt"
     }
 
     // MARK: Doodle
@@ -51,6 +66,7 @@ enum CloudRecords {
             record[DoodleField.texts] = String(decoding: data, as: UTF8.self)
         }
         record[DoodleField.drawing] = doodle.drawing.dataRepresentation()
+        record[DoodleField.deliverAt] = meta.deliverAt
     }
 
     /// me は自分の iCloud のユーザーの記録の名前。送り主の欄が無い記録を、作った人で見分けるのに使う。
@@ -79,7 +95,8 @@ enum CloudRecords {
             canvasWidth: width > 0 ? width : 170,
             canvasHeight: height > 0 ? height : 170,
             texts: texts,
-            groupID: groupID
+            groupID: groupID,
+            deliverAt: record[DoodleField.deliverAt] as? Date
         )
         return StoredDoodle(drawing: drawing, meta: meta)
     }
@@ -92,6 +109,8 @@ enum CloudRecords {
         var name: String
         var widgetSizes: [String: WidgetSizeRecord]
         var updatedAt: Date
+        var morningMinutes: Int?
+        var timeZone: String?
     }
 
     static func deviceRecordID(_ deviceID: UUID, in zoneID: CKRecordZone.ID) -> CKRecord.ID {
@@ -109,6 +128,8 @@ enum CloudRecords {
             record[DeviceField.widgetSizes] = String(decoding: data, as: UTF8.self)
         }
         record[DeviceField.updatedAt] = device.updatedAt
+        record[DeviceField.morningMinutes] = device.morningMinutes
+        record[DeviceField.timeZone] = device.timeZone
     }
 
     static func member(from record: CKRecord) -> CloudGroup.Member? {
@@ -120,8 +141,22 @@ enum CloudRecords {
             id: id,
             name: name,
             widgetSizes: sizes,
-            updatedAt: record[DeviceField.updatedAt] as? Date ?? record.modificationDate ?? .distantPast
+            updatedAt: record[DeviceField.updatedAt] as? Date ?? record.modificationDate ?? .distantPast,
+            morningMinutes: (record[DeviceField.morningMinutes] as? Int).flatMap { (0..<(24 * 60)).contains($0) ? $0 : nil },
+            timeZone: (record[DeviceField.timeZone] as? String).flatMap { TimeZone(identifier: $0) == nil ? nil : $0 }
         )
+    }
+
+    // MARK: Report
+
+    /// 通報の記録。画像は呼ぶ側が一時ファイルに書いて渡す（CKAsset はファイルから読む）。
+    static func report(of doodle: StoredDoodle, imageFile: URL) -> CKRecord {
+        let record = CKRecord(recordType: reportType)
+        record[ReportField.image] = CKAsset(fileURL: imageFile)
+        record[ReportField.reportedID] = doodle.meta.fromID
+        record[ReportField.doodleID] = doodle.id.uuidString
+        record[ReportField.drawnAt] = doodle.meta.sentAt
+        return record
     }
 
     // MARK: 記録の控え

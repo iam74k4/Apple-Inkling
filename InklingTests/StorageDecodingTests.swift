@@ -17,6 +17,23 @@ struct StorageDecodingTests {
         """)
         #expect(meta.texts.isEmpty)
         #expect(meta.shape == .medium)
+        // 届ける時刻の欄も無い（すぐ届いた一枚として読む）。
+        #expect(meta.deliverAt == nil)
+        #expect(meta.arrivesAt == meta.sentAt)
+    }
+
+    @Test func 時刻を決めた相手の一枚は時刻まで見せない() {
+        let sent = Date(timeIntervalSince1970: 1_000)
+        let at = Date(timeIntervalSince1970: 5_000)
+        let meta = DoodleMeta(id: UUID(), from: "あおい", fromID: "you", sentAt: sent, shape: .small, canvasWidth: 100, canvasHeight: 100, deliverAt: at)
+        #expect(meta.arrivesAt == at)
+        #expect(meta.isWaiting(at: Date(timeIntervalSince1970: 4_999)))
+        #expect(!meta.isVisible(me: "me", at: Date(timeIntervalSince1970: 4_999)))
+        #expect(meta.isVisible(me: "me", at: at))
+        // 送った本人には、届く前から見える。並びは送った順。
+        #expect(meta.isVisible(me: "you", at: sent))
+        #expect(meta.sortDate(me: "you") == sent)
+        #expect(meta.sortDate(me: "me") == at)
     }
 
     @Test func 知らない色や大きさは既定の値で読む() throws {

@@ -1,10 +1,12 @@
 import SwiftUI
 import WidgetKit
 
-/// 設定。あなたの名前とふたりで使う（要件 G-1）、ロック中は隠す（要件 D-6）、ウィジェットの遅れの一言（要件 F-14）。
+/// 設定。あなたの名前とふたりで使う（要件 G-1）、朝の時刻（要件 F-21）、ロック中は隠す（要件 D-6）、
+/// ウィジェットの遅れの一言（要件 F-14）、自分の絵をまとめて消す・問い合わせ（要件 F-9）。
 struct SettingsScreen: View {
     @Environment(AppModel.self) private var app
     @State private var hideWhenLocked = SharedStore.settings().hideWhenLocked
+    @State private var confirmingDeleteAll = false
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -30,6 +32,12 @@ struct SettingsScreen: View {
                             Label("ふたりで使う", systemImage: "person.2")
                         }
                     }
+                    // 相手が「朝に届ける」と選んだ絵は、この時刻に届く（要件 F-21）。ふたりのときだけ出す。
+                    if app.couple?.isPaired == true {
+                        DatePicker(selection: morning, displayedComponents: .hourAndMinute) {
+                            Label("朝の時刻", systemImage: "sunrise")
+                        }
+                    }
                 }
 
                 Section {
@@ -47,6 +55,15 @@ struct SettingsScreen: View {
                     Text("ウィジェットは少し遅れて変わることがあります。")
                 }
 
+                Section {
+                    Button("自分の絵をまとめて消す", systemImage: "trash", role: .destructive) {
+                        confirmingDeleteAll = true
+                    }
+                    Link(destination: SupportLinks.support) {
+                        Label("問い合わせ", systemImage: "envelope")
+                    }
+                }
+
                 #if DEBUG
                 Section("開発用") {
                     NavigationLink("試作の道具") {
@@ -56,6 +73,18 @@ struct SettingsScreen: View {
                 #endif
             }
             .onDisappear { app.pushProfile() }
+            .confirmationDialog("自分の絵をすべて消しますか？", isPresented: $confirmingDeleteAll, titleVisibility: .visible) {
+                Button("すべて消す", role: .destructive) {
+                    Task {
+                        await CloudSync.shared.deleteAllMine()
+                        await app.reload()
+                    }
+                }
+                Button("やめる", role: .cancel) {}
+            } message: {
+                // ふたりの絵は相手の画面からも消えるので、そのときだけ一言添える。
+                Text(app.couple?.isPaired == true ? "相手の画面からも消えます。元に戻せません。" : "元に戻せません。")
+            }
             .navigationTitle("設定")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -68,6 +97,16 @@ struct SettingsScreen: View {
 }
 
 private extension SettingsScreen {
+    /// 朝の時刻を、今日のその時刻の Date として出し入れする。
+    var morning: Binding<Date> {
+        Binding {
+            Calendar.current.date(bySettingHour: app.morningMinutes / 60, minute: app.morningMinutes % 60, second: 0, of: .now) ?? .now
+        } set: { date in
+            let parts = Calendar.current.dateComponents([.hour, .minute], from: date)
+            app.morningMinutes = (parts.hour ?? 7) * 60 + (parts.minute ?? 0)
+        }
+    }
+
     var pairingSummary: String {
         guard let couple = app.couple else { return "" }
         if couple.isPaired { return couple.partner(me: app.me)?.name ?? "" }

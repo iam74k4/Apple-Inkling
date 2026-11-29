@@ -11,6 +11,9 @@ struct CanvasScreen: View {
     @State private var history = HistoryModel()
     @State private var replaying: StoredDoodle?
     @State private var removing: StoredDoodle?
+    @State private var reporting: StoredDoodle?
+    /// 時刻を決めて送るシート（要件 F-21）。
+    @State private var pickingTime = false
     @State private var postCount = 0
     /// 送った絵が、紙から上の並びへ飛んでいく途中の絵（要件 F-18）。
     @State private var flying: FlyingDoodle?
@@ -35,10 +38,13 @@ struct CanvasScreen: View {
                     history: history,
                     me: app.me,
                     shared: group.kind != .solo,
+                    replies: replies,
+                    partnerName: group.name,
                     landingID: flying?.id,
                     checkedID: checkedID,
                     onOpen: { replaying = $0 },
-                    onRemove: { removing = $0 }
+                    onRemove: { removing = $0 },
+                    onReport: { reporting = $0 }
                 )
                 paper
             }
@@ -51,7 +57,7 @@ struct CanvasScreen: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { toolbar }
             .safeAreaInset(edge: .bottom) {
-                InkToolbar(model: model, onText: { model.beginNewText(paperSize: paperSize) }, onPost: post)
+                InkToolbar(model: model, onText: { model.beginNewText(paperSize: paperSize) }, onPost: { post() }, schedule: schedule)
                     .padding(.horizontal, 16)
                     .padding(.bottom, 8)
             }
@@ -69,6 +75,13 @@ struct CanvasScreen: View {
             .sheet(isPresented: $showingPairing) {
                 PairingScreen()
             }
+            .sheet(isPresented: $pickingTime) {
+                DeliveryTimeSheet(initial: app.partnerMorning() ?? .now.addingTimeInterval(60 * 60)) { date in
+                    post(deliverAt: date)
+                }
+                .presentationDetents([.large])
+            }
+            .reportDialog(for: $reporting)
             .confirmationDialog(
                 "この絵を取り消しますか？",
                 isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
@@ -109,8 +122,10 @@ struct CanvasScreen: View {
             }
             .task {
                 history.groupID = app.selectedGroupID
+                history.me = app.me
                 await app.refreshPlacedWidgets()
                 await app.reload()
+                history.me = app.me
                 history.groupID = app.selectedGroupID
                 model.useRecipientSizes(app.recipientWidgetSizes)
                 app.pushProfile()
@@ -119,6 +134,7 @@ struct CanvasScreen: View {
             .onReceive(NotificationCenter.default.publisher(for: .cloudDidChange)) { _ in
                 Task {
                     await app.reload()
+                    history.me = app.me
                     history.groupID = app.selectedGroupID
                     history.reload()
                     model.useRecipientSizes(app.recipientWidgetSizes)
@@ -128,9 +144,17 @@ struct CanvasScreen: View {
                 history.groupID = newValue
                 model.useRecipientSizes(app.recipientWidgetSizes)
             }
+            // 相手が時刻を決めて送った一枚は、その時刻になったら並べ、ウィジェットにも出す（要件 F-21・T-38）。
+            .task(id: history.nextArrival) {
+                guard let arrival = history.nextArrival else { return }
+                try? await Task.sleep(for: .seconds(max(arrival.timeIntervalSinceNow, 0) + 0.5))
+                guard !Task.isCancelled else { return }
+                history.reload()
+                app.refreshWidget()
+            }
             // ウィジェットを押したときは、その一枚を描いた順に見せる（要件 F-20）。
             .onOpenURL { url in
-                guard url.scheme == "inkling", url.host == "latest", let latest = SharedStore.loadLatest() else { return }
+                guard url.scheme == "inkling", url.host == "latest", let latest = SharedStore.doodle(at: .now) else { return }
                 replaying = latest
             }
             .onChange(of: scenePhase) { _, phase in
@@ -257,7 +281,8 @@ struct CanvasScreen: View {
 
     // MARK: 送ったときの動き（要件 F-18）
 
-    private static let space = "canvas"
+    // 座標の名前。形を測る閉じた処理（Sendable）からも読めるように、どのアクターにも属さないものにする。
+    private nonisolated static let space = "canvas"
 
     /// 紙から上の並びへ飛んでいく絵。文字の知らせは出さない。
     struct FlyingDoodle: Identifiable {
@@ -321,13 +346,40 @@ struct CanvasScreen: View {
         }
     }
 
-    private func post() {
+    /// 自分の絵への、相手の返事（要件 F-5）。
+    private var replies: [UUID: [ReactionKind]] {
+        guard group.kind != .solo else { return [:] }
+        var result: [UUID: [ReactionKind]] = [:]
+        for doodle in history.items where doodle.meta.isMine(me: app.me) {
+            let kinds = app.partnerReactions(to: doodle)
+            if !kinds.isEmpty { result[doodle.id] = kinds }
+        }
+        return result
+    }
+
+    /// 時刻を決めて送る道（要件 F-21）。相手とつながっているときだけ。
+    private var schedule: InkToolbar.Schedule? {
+        guard let morning = app.partnerMorning() else { return nil }
+        return InkToolbar.Schedule(
+            morning: morning,
+            onMorning: { post(deliverAt: app.partnerMorning() ?? morning) },
+            onPickTime: { pickingTime = true }
+        )
+    }
+
+    /// deliverAt は、時刻を決めて送るときの届ける時刻（要件 F-21）。ひとり使いでは使わない。
+    private func post(deliverAt: Date? = nil) {
         let group = group
         let cloudGroup = app.currentCloudGroup
         let name = group.kind == .solo || app.displayName.isEmpty ? "自分" : app.displayName
-        guard let doodle = model.post(canvasSize: paperSize, group: group, from: name, fromID: cloudGroup == nil ? nil : app.me, deliver: { doodle in
-            try history.add(doodle)
-        }) else { return }
+        guard let doodle = model.post(
+            canvasSize: paperSize,
+            group: group,
+            from: name,
+            fromID: cloudGroup == nil ? nil : app.me,
+            deliverAt: cloudGroup == nil ? nil : deliverAt,
+            deliver: { doodle in try history.add(doodle) }
+        ) else { return }
         app.refreshWidget()
         history.refreshLatest()
         if cloudGroup != nil {

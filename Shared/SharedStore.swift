@@ -18,6 +18,8 @@ struct DoodleMeta: Codable, Sendable, Hashable {
     var texts: [TextItem] = []
     /// どのグループの一枚か（要件 G-1）。前の形のファイルには無いので省ける。
     var groupID: UUID?
+    /// 届ける時刻（要件 F-21・T-38）。すぐ送った一枚は nil。前の形のファイルには無い。
+    var deliverAt: Date?
 
     var canvasSize: CGSize { CGSize(width: canvasWidth, height: canvasHeight) }
 
@@ -27,8 +29,29 @@ struct DoodleMeta: Codable, Sendable, Hashable {
         return fromID == me
     }
 
-    init(id: UUID, from: String, fromID: String? = nil, sentAt: Date, shape: PaperShape, canvasWidth: Double, canvasHeight: Double, texts: [TextItem] = [], groupID: UUID? = nil) {
+    /// 相手に届く時刻。すぐ送った一枚は送った時刻（CloudKit の作成日時。要件 T-25）。
+    /// 時刻を決めて送った一枚は、送った人の端末で決めた時刻。
+    var arrivesAt: Date { max(deliverAt ?? sentAt, sentAt) }
+
+    /// まだ届けない一枚か（時刻を決めて送り、その時刻より前）。
+    func isWaiting(at now: Date) -> Bool {
+        guard let deliverAt else { return false }
+        return deliverAt > now
+    }
+
+    /// この端末で見せてよいか。相手の一枚は、届く時刻になるまで出さない（要件 T-38）。自分の一枚はいつでも見える。
+    func isVisible(me: String?, at now: Date) -> Bool {
+        isMine(me: me) || !isWaiting(at: now)
+    }
+
+    /// 並べる順の時刻。自分の一枚は送った時刻、相手の一枚は届いた時刻。
+    func sortDate(me: String?) -> Date {
+        isMine(me: me) ? sentAt : arrivesAt
+    }
+
+    init(id: UUID, from: String, fromID: String? = nil, sentAt: Date, shape: PaperShape, canvasWidth: Double, canvasHeight: Double, texts: [TextItem] = [], groupID: UUID? = nil, deliverAt: Date? = nil) {
         self.groupID = groupID
+        self.deliverAt = deliverAt
         self.id = id
         self.from = from
         self.fromID = fromID
@@ -51,11 +74,12 @@ struct DoodleMeta: Codable, Sendable, Hashable {
         canvasHeight = try container.decode(Double.self, forKey: .canvasHeight)
         texts = try container.decodeIfPresent([TextItem].self, forKey: .texts) ?? []
         groupID = try container.decodeIfPresent(UUID.self, forKey: .groupID)
+        deliverAt = try container.decodeIfPresent(Date.self, forKey: .deliverAt)
     }
 
-    /// VoiceOver で読む文（要件 F-17・S-4）。
+    /// VoiceOver で読む文（要件 F-17・S-4）。時刻は届いた時刻。
     func accessibilityText(relativeTo now: Date) -> String {
-        let time = NoteTime.string(for: sentAt, relativeTo: now)
+        let time = NoteTime.string(for: arrivesAt, relativeTo: now)
         let words = texts.map(\.text).joined(separator: "、")
         return words.isEmpty ? "\(from) からの絵、\(time)" : "\(from) からの絵「\(words)」、\(time)"
     }
@@ -125,10 +149,12 @@ enum SharedStore {
     /// 最新の一枚。線のデータと添え書きを1つのファイルにまとめる（書いている途中にウィジェットが読んでも、
     /// 新しい線と古い添え書きを組み合わせないように）。
     private static let latestFile = "latest-doodle.json"
+    /// 時刻を決めて送られ、まだ届いていない相手の一枚のうち、いちばん早く届くもの（要件 F-21・T-38）。
+    /// ウィジェットは、その時刻になったら（アプリが動いていなくても）こちらに切り替える。
+    private static let upcomingFile = "upcoming-doodle.json"
     private static let tokenFile = "widget-push-token.json"
     private static let settingsFile = "settings.json"
-
-
+    private static let cloudContextFile = "cloud-context.json"
 
     /// App Group の ID。Info.plist の InklingAppGroup（Config/Base.xcconfig の APP_GROUP_ID）から読む。
     static var groupID: String? {
@@ -154,6 +180,37 @@ enum SharedStore {
     static func clearLatest() {
         guard let directory else { return }
         try? FileManager.default.removeItem(at: directory.appending(path: latestFile))
+    }
+
+    static func saveUpcoming(_ doodle: StoredDoodle?) {
+        guard let directory else { return }
+        let url = directory.appending(path: upcomingFile)
+        if let doodle {
+            try? DoodleFile.encoder().encode(DoodleFile(doodle)).write(to: url, options: .atomic)
+        } else {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    static func loadUpcoming() -> StoredDoodle? {
+        let file: DoodleFile? = readJSON(upcomingFile)
+        return file?.doodle
+    }
+
+    /// ウィジェットが now に出す一枚。まだ届いていなかった一枚の時刻が来ていれば、そちらを出す（要件 T-38）。
+    static func doodle(at date: Date) -> StoredDoodle? {
+        if let upcoming = loadUpcoming(), !upcoming.meta.isWaiting(at: date) { return upcoming }
+        return loadLatest()
+    }
+
+    // MARK: ウィジェットの ♡ ボタンの手がかり
+
+    static func saveCloudContext(_ context: CloudContext) {
+        writeJSON(context, to: cloudContextFile)
+    }
+
+    static func loadCloudContext() -> CloudContext? {
+        readJSON(cloudContextFile)
     }
 
     static func saveWidgetToken(_ record: WidgetTokenRecord) {

@@ -1,6 +1,7 @@
 import CloudKit
 import Foundation
 import OSLog
+import WidgetKit
 
 extension Notification.Name {
     /// iCloud から一枚・グループ・状態が変わったとき。画面はこれを受けて読み直す。
@@ -26,10 +27,13 @@ struct CloudSnapshot: Sendable {
     var lastError: String?
 }
 
-/// 名前と、置いているウィジェットの寸法。相手に Device の記録で渡す（要件 T-3・D-2）。
+/// 名前と、置いているウィジェットの寸法と、朝の時刻。相手に Device の記録で渡す（要件 T-3・D-2・F-21）。
+/// 朝の時刻とタイムゾーンは後から足したので、前の形の控えには無い。
 struct CloudProfile: Codable, Sendable, Equatable {
     var name: String
     var widgetSizes: [String: WidgetSizeRecord]
+    var morningMinutes: Int?
+    var timeZone: String?
 }
 
 enum CloudSyncError: LocalizedError {
@@ -62,6 +66,7 @@ actor CloudSync: CKSyncEngineDelegate {
 
     private let container: CKContainer?
     private let history: HistoryStore?
+    private let reactions: ReactionStore?
     private let groupStore: GroupStore?
     private let directory: URL?
     private let deviceID: UUID
@@ -83,6 +88,8 @@ actor CloudSync: CKSyncEngineDelegate {
     private var lastError: String?
     /// 自分で解除している途中のゾーンの名前。その間に消えたことが分かっても「相手が解除しました」は出さない。
     private var leaving: Set<String> = []
+    /// ウィジェットの ♡ ボタンに最後に渡した手がかり。変わったときだけ書く。
+    private var savedContext: CloudContext?
 
     private static let meKey = "cloudUserRecordName"
     private static let deviceKey = "cloudDeviceID"
@@ -96,6 +103,7 @@ actor CloudSync: CKSyncEngineDelegate {
             container = nil
         }
         history = .standard
+        reactions = .standard
         groupStore = .standard
         directory = CloudFiles.directory
         let defaults = UserDefaults.standard
@@ -137,6 +145,7 @@ actor CloudSync: CKSyncEngineDelegate {
             delegate: self
         ))
         await refreshAccount()
+        await takeReactionOutbox()
     }
 
     /// アプリが前に出たとき・知らせが届いたときに、待たずに取りに行く（要件 R-1・R-5）。
@@ -144,6 +153,7 @@ actor CloudSync: CKSyncEngineDelegate {
         guard started else { return }
         await refreshAccount()
         guard status == .available else { return }
+        await takeReactionOutbox()
         for engine in [privateEngine, sharedEngine].compactMap({ $0 }) {
             do {
                 try await engine.fetchChanges()
@@ -187,13 +197,109 @@ actor CloudSync: CKSyncEngineDelegate {
         await sendNow(engine)
     }
 
-    /// 取り消し（要件 F-8）。相手の綴りとウィジェットからも消える。
+    /// 取り消し（要件 F-8）。相手の綴りとウィジェットからも消える。その一枚への返事も一緒に消す。
     func delete(_ doodle: StoredDoodle) async {
         guard let group = group(id: doodle.meta.groupID), let engine = engine(for: group) else { return }
-        let recordID = CloudRecords.doodleRecordID(doodle.id, in: group.zoneID)
-        engine.state.remove(pendingRecordZoneChanges: [.saveRecord(recordID)])
-        engine.state.add(pendingRecordZoneChanges: [.deleteRecord(recordID)])
+        enqueueDeletion(of: doodle, in: group, engine: engine)
+        changed()
         await sendNow(engine)
+    }
+
+    /// 自分の絵をまとめて消す（要件 F-9）。ひとり使いの絵はこの端末から、ふたりの絵は iCloud からも消える（相手の画面からも消える）。
+    func deleteAllMine() async {
+        if started, me == nil { await refreshAccount() }
+        var touched: [CKSyncEngine] = []
+        for doodle in (history?.all() ?? []) where doodle.meta.isMine(me: me) {
+            try? history?.remove(doodle.id)
+            if let group = group(id: doodle.meta.groupID), let engine = engine(for: group) {
+                enqueueDeletion(of: doodle, in: group, engine: engine)
+                if !touched.contains(where: { $0 === engine }) { touched.append(engine) }
+            }
+        }
+        changed()
+        for engine in touched { await sendNow(engine) }
+    }
+
+    private func enqueueDeletion(of doodle: StoredDoodle, in group: CloudGroup, engine: CKSyncEngine) {
+        var recordIDs = [CloudRecords.doodleRecordID(doodle.id, in: group.zoneID)]
+        for reaction in reactions?.all() ?? [] where reaction.doodleID == doodle.id {
+            recordIDs.append(ReactionRecord.recordID(reaction, in: group.zoneID))
+        }
+        reactions?.removeAll { $0.doodleID == doodle.id }
+        engine.state.remove(pendingRecordZoneChanges: recordIDs.map { .saveRecord($0) })
+        engine.state.add(pendingRecordZoneChanges: recordIDs.map { .deleteRecord($0) })
+    }
+
+    // MARK: 返事（要件 F-5）
+
+    /// スタンプを付ける・外す。一枚・スタンプ・付けた人で記録の名前が決まるので、何度押しても1つ。待たずにすぐ送る。
+    func setReaction(_ kind: ReactionKind, on doodle: StoredDoodle, to on: Bool) async {
+        guard let me, let group = group(id: doodle.meta.groupID), let engine = engine(for: group) else { return }
+        let reaction = StoredReaction(doodleID: doodle.id, kind: kind, fromID: me, groupID: group.id, createdAt: .now)
+        apply(ReactionChange(reaction: reaction, added: on, at: .now, sent: false), in: group, engine: engine)
+        reactionsChanged(for: [doodle.id])
+        await sendNow(engine)
+    }
+
+    /// ウィジェットの ♡ ボタン（別のプロセス）が置いていった操作を、写しと iCloud に入れる（要件 T-13・T-26）。
+    /// ウィジェットが iCloud に送れていれば写しにだけ入れ、送れていなければここで送る。
+    private func takeReactionOutbox() async {
+        // 自分が誰か分かるまでは読まずに残す（iCloud にまだつながっていないときに、♡ を捨てないように）。
+        guard status == .available, me != nil else { return }
+        let pending = ReactionOutbox.pending()
+        guard !pending.isEmpty else { return }
+        var touched: [CKSyncEngine] = []
+        var doodleIDs: Set<UUID> = []
+        for (url, change) in pending {
+            ReactionOutbox.remove(url)
+            guard change.reaction.fromID == me, let group = group(id: change.reaction.groupID), let engine = engine(for: group) else { continue }
+            apply(change, in: group, engine: engine)
+            doodleIDs.insert(change.reaction.doodleID)
+            if !change.sent, !touched.contains(where: { $0 === engine }) { touched.append(engine) }
+        }
+        reactionsChanged(for: doodleIDs)
+        for engine in touched { await sendNow(engine) }
+    }
+
+    private func apply(_ change: ReactionChange, in group: CloudGroup, engine: CKSyncEngine) {
+        let recordID = ReactionRecord.recordID(change.reaction, in: group.zoneID)
+        if change.added {
+            reactions?.add(change.reaction)
+        } else {
+            reactions?.remove(id: change.reaction.id)
+        }
+        guard !change.sent else { return }
+        if change.added {
+            engine.state.remove(pendingRecordZoneChanges: [.deleteRecord(recordID)])
+            engine.state.add(pendingRecordZoneChanges: [.saveRecord(recordID)])
+        } else {
+            engine.state.remove(pendingRecordZoneChanges: [.saveRecord(recordID)])
+            engine.state.add(pendingRecordZoneChanges: [.deleteRecord(recordID)])
+        }
+    }
+
+    /// 返事が変わったとき。画面に知らせ、ウィジェットに出ている一枚の返事なら、ウィジェットの ♡ を描き直させる。
+    private func reactionsChanged(for doodleIDs: Set<UUID>) {
+        if let latest = SharedStore.doodle(at: .now)?.id, doodleIDs.contains(latest) {
+            WidgetCenter.shared.reloadTimelines(ofKind: WidgetPlacement.doodleWidgetKind)
+        }
+        notify()
+    }
+
+    // MARK: 通報（要件 F-9・T-19）
+
+    /// 公開のデータベースに Report を作る。運営は CloudKit Console で見る。送るのは、その絵の画像と、描いた人・一枚の ID だけ（要件 T-28）。
+    func report(_ doodle: StoredDoodle, image: Data) async throws {
+        try await ensureAvailable()
+        guard let container else { throw CloudSyncError.notAvailable }
+        let file = FileManager.default.temporaryDirectory.appending(path: "report-\(UUID().uuidString).png")
+        do {
+            try image.write(to: file, options: .atomic)
+            defer { try? FileManager.default.removeItem(at: file) }
+            _ = try await container.publicCloudDatabase.save(CloudRecords.report(of: doodle, imageFile: file))
+        } catch {
+            throw Self.friendly(error)
+        }
     }
 
     // MARK: ふたりで始める（招待・参加・解除）
@@ -366,12 +472,29 @@ actor CloudSync: CKSyncEngineDelegate {
             for modification in changes.modifications {
                 apply(modification.record)
             }
-            for deletion in changes.deletions where deletion.recordType == CloudRecords.doodleType {
-                if let id = CloudRecords.doodleID(of: deletion.recordID) { try? history?.remove(id) }
+            var reacted: Set<UUID> = []
+            for modification in changes.modifications where modification.record.recordType == CloudRecords.reactionType {
+                if let id = (modification.record[ReactionRecord.Field.doodleID] as? String).flatMap(UUID.init(uuidString:)) { reacted.insert(id) }
+            }
+            for deletion in changes.deletions {
+                switch deletion.recordType {
+                case CloudRecords.doodleType:
+                    if let id = CloudRecords.doodleID(of: deletion.recordID) {
+                        try? history?.remove(id)
+                        reactions?.removeAll { $0.doodleID == id }
+                    }
+                case CloudRecords.reactionType:
+                    let name = deletion.recordID.recordName
+                    if let reaction = reactions?.all().first(where: { $0.id == name }) { reacted.insert(reaction.doodleID) }
+                    reactions?.remove(id: name)
+                default:
+                    break
+                }
             }
             saveGroups()
             saveSystemFields()
             changed()
+            if !reacted.isEmpty { reactionsChanged(for: reacted) }
 
         case .sentRecordZoneChanges(let sent):
             handleSent(sent, engine: syncEngine)
@@ -428,6 +551,10 @@ actor CloudSync: CKSyncEngineDelegate {
             if let member = CloudRecords.member(from: record) {
                 group.upsert(member)
             }
+        case CloudRecords.reactionType:
+            if let reaction = ReactionRecord.reaction(from: record, groupID: group.id) {
+                reactions?.add(reaction)
+            }
         case CKRecord.SystemType.share:
             if let share = record as? CKShare {
                 if applyShare(share, to: &group) { return }
@@ -469,7 +596,7 @@ actor CloudSync: CKSyncEngineDelegate {
                 if let member = CloudRecords.member(from: record), var group = groups[zoneName] {
                     group.upsert(member)
                     groups[zoneName] = group
-                    savedProfiles[zoneName] = CloudProfile(name: member.name, widgetSizes: member.widgetSizes)
+                    savedProfiles[zoneName] = CloudProfile(name: member.name, widgetSizes: member.widgetSizes, morningMinutes: member.morningMinutes, timeZone: member.timeZone)
                 }
             } else if record.recordType == CloudRecords.doodleType, let group = groups[zoneName],
                       let doodle = CloudRecords.doodle(from: record, groupID: group.id, me: me) {
@@ -540,7 +667,16 @@ actor CloudSync: CKSyncEngineDelegate {
             guard let me else { return nil }
             let record = systemFields[fieldKey(recordID)].flatMap(CloudRecords.record(fromSystemFields:))
                 ?? CKRecord(recordType: CloudRecords.deviceType, recordID: recordID)
-            CloudRecords.fill(record, with: CloudRecords.DeviceInfo(memberID: me, name: profile.name, widgetSizes: profile.widgetSizes, updatedAt: .now))
+            CloudRecords.fill(record, with: CloudRecords.DeviceInfo(
+                memberID: me, name: profile.name, widgetSizes: profile.widgetSizes, updatedAt: .now,
+                morningMinutes: profile.morningMinutes, timeZone: profile.timeZone
+            ))
+            return record
+        }
+        if ReactionRecord.isReaction(recordID) {
+            guard let reaction = reactions?.all().first(where: { $0.id == recordID.recordName }), reaction.groupID == group.id else { return nil }
+            let record = CKRecord(recordType: CloudRecords.reactionType, recordID: recordID)
+            ReactionRecord.fill(record, with: reaction)
             return record
         }
         if let id = CloudRecords.doodleID(of: recordID), var doodle = history?.load(id), doodle.meta.groupID == group.id {
@@ -588,6 +724,7 @@ actor CloudSync: CKSyncEngineDelegate {
     private func removeGroup(_ zoneName: String, notice newNotice: String?) {
         guard let group = groups.removeValue(forKey: zoneName) else { return }
         history?.removeAll(groupID: group.id)
+        reactions?.removeAll { $0.groupID == group.id }
         systemFields = systemFields.filter { !$0.key.hasPrefix(zoneName + "/") }
         savedProfiles[zoneName] = nil
         for engine in [privateEngine, sharedEngine].compactMap({ $0 }) {
@@ -636,6 +773,7 @@ actor CloudSync: CKSyncEngineDelegate {
             log.error("iCloud の状態を確かめられませんでした: \(error.localizedDescription, privacy: .public)")
             status = .unavailable
         }
+        saveCloudContext()
         notify()
     }
 
@@ -675,6 +813,21 @@ actor CloudSync: CKSyncEngineDelegate {
 
     private func saveGroups() {
         try? groupStore?.save(groups.values.sorted { $0.createdAt < $1.createdAt })
+        saveCloudContext()
+    }
+
+    /// ウィジェットの ♡ ボタンが iCloud に直に書くための手がかりを App Group に置く（変わったときだけ）。
+    private func saveCloudContext() {
+        let context = CloudContext(
+            me: me,
+            zones: groups.values
+                .filter(\.isPaired)
+                .map { CloudContext.Zone(groupID: $0.id, zoneName: $0.zoneName, ownerName: $0.ownerName) }
+                .sorted { $0.zoneName < $1.zoneName }
+        )
+        guard context != savedContext else { return }
+        savedContext = context
+        SharedStore.saveCloudContext(context)
     }
 
     private func saveSystemFields() {
