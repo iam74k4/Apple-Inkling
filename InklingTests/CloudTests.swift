@@ -44,6 +44,15 @@ struct CloudGroupTests {
         #expect(group.partnerWidgetSizes(me: nil).isEmpty)
     }
 
+    @Test func 朝に届ける時刻は相手の朝の時刻と土地で決める() {
+        var group = CloudGroup(id: UUID(), kind: .couple, ownerName: CKCurrentUserDefaultName, createdAt: .now)
+        group.upsert(.init(id: "you", name: "あおい", updatedAt: Date(timeIntervalSince1970: 10), morningMinutes: 6 * 60 + 30, timeZone: "Asia/Tokyo"))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Tokyo")!
+        let now = calendar.date(from: DateComponents(year: 2026, month: 11, day: 29, hour: 22))!
+        #expect(group.partnerMorning(me: "me", after: now) == calendar.date(from: DateComponents(year: 2026, month: 11, day: 30, hour: 6, minute: 30)))
+    }
+
     @Test func 読めないグループがあっても残りは読める() throws {
         let url = FileManager.default.temporaryDirectory.appending(path: "groups-\(UUID().uuidString).json")
         let store = GroupStore(url: url)
@@ -116,6 +125,58 @@ struct CloudRecordTests {
         #expect(restored.meta.isMine(me: "me"))
     }
 
+    @Test func 届ける時刻を記録に入れて戻せる() throws {
+        var original = doodle(groupID: UUID())
+        original.meta.deliverAt = Date(timeIntervalSince1970: 9_000)
+        let record = CKRecord(recordType: CloudRecords.doodleType, recordID: CloudRecords.doodleRecordID(original.id, in: zoneID))
+        CloudRecords.fill(record, with: original)
+        let restored = try #require(CloudRecords.doodle(from: record, groupID: UUID()))
+        #expect(restored.meta.deliverAt == Date(timeIntervalSince1970: 9_000))
+        // すぐ送った一枚には、届ける時刻の欄を書かない。
+        let now = doodle(groupID: UUID())
+        let plain = CKRecord(recordType: CloudRecords.doodleType, recordID: CloudRecords.doodleRecordID(now.id, in: zoneID))
+        CloudRecords.fill(plain, with: now)
+        #expect(plain[CloudRecords.DoodleField.deliverAt] == nil)
+    }
+
+    @Test func 返事を記録に入れて戻せる() throws {
+        let reaction = StoredReaction(doodleID: UUID(), kind: .thanks, fromID: "_you", groupID: UUID(), createdAt: Date(timeIntervalSince1970: 3_000))
+        let recordID = ReactionRecord.recordID(reaction, in: zoneID)
+        #expect(ReactionRecord.isReaction(recordID))
+        #expect(!CloudRecords.isDevice(recordID))
+        #expect(CloudRecords.doodleID(of: recordID) == nil)
+        let record = CKRecord(recordType: ReactionRecord.type, recordID: recordID)
+        ReactionRecord.fill(record, with: reaction)
+        let restored = try #require(ReactionRecord.reaction(from: record, groupID: reaction.groupID))
+        #expect(restored == reaction)
+        // 同じ人・同じ一枚・同じスタンプなら、記録の名前は同じ（何度押しても1つ）。
+        var again = reaction
+        again.createdAt = .now
+        #expect(again.id == reaction.id)
+    }
+
+    @Test func 知らないスタンプの返事は読まない() {
+        let record = CKRecord(recordType: ReactionRecord.type, recordID: CKRecord.ID(recordName: "reaction.x", zoneID: zoneID))
+        record[ReactionRecord.Field.doodleID] = UUID().uuidString
+        record[ReactionRecord.Field.kind] = "wink"
+        record[ReactionRecord.Field.fromID] = "_you"
+        #expect(ReactionRecord.reaction(from: record, groupID: UUID()) == nil)
+    }
+
+    @Test func 通報には絵と描いた人と一枚のIDだけを入れる() throws {
+        let original = doodle(groupID: UUID())
+        let file = FileManager.default.temporaryDirectory.appending(path: "report-test-\(UUID().uuidString).png")
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let record = CloudRecords.report(of: original, imageFile: file)
+        #expect(record.recordType == CloudRecords.reportType)
+        #expect(Set(record.allKeys()) == [CloudRecords.ReportField.image, CloudRecords.ReportField.reportedID, CloudRecords.ReportField.doodleID, CloudRecords.ReportField.drawnAt])
+        #expect(record[CloudRecords.ReportField.reportedID] as? String == "_you")
+        #expect(record[CloudRecords.ReportField.doodleID] as? String == original.id.uuidString)
+        // 名前は送らない（要件 T-28）。
+        #expect(record.allKeys().allSatisfy { !($0.contains("name") || $0.contains("Name")) })
+    }
+
     @Test func 線のデータが無い記録は読まない() {
         let record = CKRecord(recordType: CloudRecords.doodleType, recordID: CKRecord.ID(recordName: UUID().uuidString, zoneID: zoneID))
         #expect(CloudRecords.doodle(from: record, groupID: UUID()) == nil)
@@ -127,12 +188,21 @@ struct CloudRecordTests {
         #expect(CloudRecords.isDevice(recordID))
         #expect(CloudRecords.doodleID(of: recordID) == nil)
         let record = CKRecord(recordType: CloudRecords.deviceType, recordID: recordID)
-        CloudRecords.fill(record, with: .init(memberID: "_me", name: "たかし", widgetSizes: ["large": WidgetSizeRecord(width: 336, height: 354)], updatedAt: Date(timeIntervalSince1970: 50)))
+        CloudRecords.fill(record, with: .init(memberID: "_me", name: "たかし", widgetSizes: ["large": WidgetSizeRecord(width: 336, height: 354)], updatedAt: Date(timeIntervalSince1970: 50),
+                                              morningMinutes: 6 * 60, timeZone: "Asia/Tokyo"))
         let member = try #require(CloudRecords.member(from: record))
         #expect(member.id == "_me")
         #expect(member.name == "たかし")
         #expect(member.widgetSizes["large"]?.height == 354)
         #expect(member.updatedAt == Date(timeIntervalSince1970: 50))
+        #expect(member.morningMinutes == 360)
+        #expect(member.timeZone == "Asia/Tokyo")
+        // 前の版の端末の記録（朝の時刻が無い）や、変な値は、無いものとして読む。
+        record[CloudRecords.DeviceField.morningMinutes] = 99_999
+        record[CloudRecords.DeviceField.timeZone] = "Mars/Olympus"
+        let odd = try #require(CloudRecords.member(from: record))
+        #expect(odd.morningMinutes == nil)
+        #expect(odd.timeZone == nil)
     }
 
     @Test func 版の印を残して同じ記録に戻せる() throws {
@@ -180,9 +250,87 @@ struct WidgetFeedTests {
         #expect(WidgetFeed.pick(from: [old, solo], groups: [waiting], me: "me")?.id == solo.id)
     }
 
+    @Test func 時刻を決めた相手の一枚は時刻になるまで出さない() {
+        let group = couple(paired: true)
+        let earlier = doodle(group: group.id, fromID: "you", at: 100)
+        var letter = doodle(group: group.id, fromID: "you", at: 200)
+        letter.meta.deliverAt = Date(timeIntervalSince1970: 1_000)
+        // 朝の手紙より後に、すぐ送った一枚。届いたのはこちらが先。
+        let later = doodle(group: group.id, fromID: "you", at: 300)
+        let doodles = [earlier, letter, later]
+        #expect(WidgetFeed.pick(from: doodles, groups: [group], me: "me", now: Date(timeIntervalSince1970: 500))?.id == later.id)
+        #expect(WidgetFeed.upcoming(from: doodles, groups: [group], me: "me", now: Date(timeIntervalSince1970: 500))?.id == letter.id)
+        // 時刻が来たら、届いた順で一番新しい朝の手紙を出す。
+        #expect(WidgetFeed.pick(from: doodles, groups: [group], me: "me", now: Date(timeIntervalSince1970: 1_000))?.id == letter.id)
+        #expect(WidgetFeed.upcoming(from: doodles, groups: [group], me: "me", now: Date(timeIntervalSince1970: 1_000)) == nil)
+    }
+
     @Test func 送り主のIDが無い一枚は自分の一枚() {
         #expect(doodle(group: nil, fromID: nil, at: 0).meta.isMine(me: "me"))
         #expect(doodle(group: nil, fromID: "me", at: 0).meta.isMine(me: "me"))
         #expect(!doodle(group: nil, fromID: "you", at: 0).meta.isMine(me: "me"))
+    }
+}
+
+/// 返事の写し（要件 F-5・T-13・T-26）。ウィジェットの ♡ ボタンの操作を重ねて、いま付いているかを決める。
+struct ReactionStoreTests {
+    private func store() -> ReactionStore {
+        ReactionStore(url: FileManager.default.temporaryDirectory.appending(path: "reactions-\(UUID().uuidString).json"))
+    }
+
+    private func heart(_ doodleID: UUID = UUID()) -> StoredReaction {
+        StoredReaction(doodleID: doodleID, kind: .heart, fromID: "me", groupID: UUID(), createdAt: Date(timeIntervalSince1970: 10))
+    }
+
+    @Test func 付けて外せる() {
+        let store = store()
+        let reaction = heart()
+        store.add(reaction)
+        store.add(reaction)
+        #expect(store.all().count == 1)
+        #expect(store.isOn(reaction, outbox: []))
+        store.remove(id: reaction.id)
+        #expect(store.all().isEmpty)
+    }
+
+    @Test func ウィジェットの操作は新しいほうが勝つ() {
+        let store = store()
+        let reaction = heart()
+        store.add(reaction)
+        let off = ReactionChange(reaction: reaction, added: false, at: Date(timeIntervalSince1970: 20), sent: true)
+        let on = ReactionChange(reaction: reaction, added: true, at: Date(timeIntervalSince1970: 30), sent: false)
+        #expect(!store.isOn(reaction, outbox: [off]))
+        #expect(store.isOn(reaction, outbox: [off, on]))
+        // ほかの一枚への操作は関係ない。
+        #expect(store.isOn(reaction, outbox: [ReactionChange(reaction: heart(), added: false, at: .now, sent: true)]))
+    }
+
+    @Test func 一枚ごとにまとめて消せる() {
+        let store = store()
+        let doodleID = UUID()
+        store.add(heart(doodleID))
+        store.add(StoredReaction(doodleID: doodleID, kind: .laugh, fromID: "you", groupID: UUID(), createdAt: .now))
+        let other = heart()
+        store.add(other)
+        store.removeAll { $0.doodleID == doodleID }
+        #expect(store.all().map(\.id) == [other.id])
+    }
+
+    @Test func 読めない返事があっても残りは読める() throws {
+        let store = store()
+        let reaction = heart()
+        store.add(reaction)
+        var json = try #require(String(data: Data(contentsOf: store.url), encoding: .utf8))
+        json = json.replacingOccurrences(of: "[", with: "[{\"kind\":\"wink\"},", options: [], range: json.range(of: "["))
+        try Data(json.utf8).write(to: store.url)
+        #expect(store.all().map(\.id) == [reaction.id])
+    }
+}
+
+/// 問い合わせ先（要件 F-9）。
+struct SupportLinksTests {
+    @Test func 問い合わせはAstLogのサポートのページ() {
+        #expect(SupportLinks.support.host() == "astlog.dev")
+        #expect(SupportLinks.support.path() == "/apps/item/inkling/support")
     }
 }

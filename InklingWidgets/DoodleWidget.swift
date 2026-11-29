@@ -4,6 +4,7 @@ import WidgetKit
 
 /// 相手の一枚を出すウィジェット（要件 D-3・D-4・F-3）。
 /// App Group の最新の一枚を読み、置かれた大きさと表示に合わせて、要る1枚だけをその場で絵にする（要件 T-10・T-11）。
+/// ホーム画面と StandBy では、相手の一枚に ♡ のボタンを1つ置く（要件 F-5・T-13）。
 struct DoodleWidget: Widget {
     static let kind = WidgetPlacement.doodleWidgetKind
 
@@ -34,6 +35,10 @@ struct DoodleEntry: TimelineEntry {
     /// 絵を収める大きさ（ウィジェットの寸法から余白と添え書きを除いたもの）。
     let target: CGSize
     let hideWhenLocked: Bool
+    /// ♡ のボタンを出すか（相手とつながっているグループの、相手の一枚のとき）。
+    var canHeart = false
+    /// もう ♡ を付けているか。
+    var hearted = false
 
     static func empty(at date: Date = .now) -> DoodleEntry {
         DoodleEntry(date: date, doodle: nil, target: .zero, hideWhenLocked: false)
@@ -51,15 +56,28 @@ struct DoodleProvider: TimelineProvider {
         recordSize(in: context)
         let now = Date.now
         // 日付の変わり目にも描き直す（「23:05」を「昨日 23:05」に変えるため。要件 T-12）。
-        let entries = [makeEntry(at: now, in: context), makeEntry(at: NoteTime.nextMidnight(after: now), in: context)]
+        var dates = [now, NoteTime.nextMidnight(after: now)]
+        // 時刻を決めて送られた一枚は、その時刻に、アプリを待たずに出す（要件 F-21・T-38）。
+        if let arrival = SharedStore.loadUpcoming()?.meta.deliverAt, arrival > now {
+            dates.append(arrival)
+        }
+        let entries = dates.sorted().map { makeEntry(at: $0, in: context) }
         // 予備として1時間ごとに更新を頼む。ふだんはアプリの投函とプッシュで描き直す。
         completion(Timeline(entries: entries, policy: .after(now.addingTimeInterval(60 * 60))))
     }
 
     private func makeEntry(at date: Date, in context: Context) -> DoodleEntry {
-        guard let stored = SharedStore.loadLatest() else { return .empty(at: date) }
+        guard let stored = SharedStore.doodle(at: date) else { return .empty(at: date) }
         let target = WidgetLayout.contentSize(for: context.displaySize, accessory: context.family == .accessoryRectangular)
-        return DoodleEntry(date: date, doodle: stored, target: target, hideWhenLocked: SharedStore.settings().hideWhenLocked)
+        var entry = DoodleEntry(date: date, doodle: stored, target: target, hideWhenLocked: SharedStore.settings().hideWhenLocked)
+        // ♡ は、相手とつながっているグループの、相手の一枚にだけ付けられる。
+        if let cloud = SharedStore.loadCloudContext(), let me = cloud.me, let groupID = stored.meta.groupID,
+           cloud.zones.contains(where: { $0.groupID == groupID }), !stored.meta.isMine(me: me) {
+            entry.canHeart = true
+            let heart = StoredReaction(doodleID: stored.id, kind: .heart, fromID: me, groupID: groupID, createdAt: date)
+            entry.hearted = ReactionStore.standard?.isOn(heart) ?? false
+        }
+        return entry
     }
 
     /// 置かれた大きさの「絵が入る枠」の寸法を書いておく。紙の形と、相手の見え方の見本をそれに合わせる（要件 D-2・T-30）。
@@ -101,6 +119,7 @@ struct DoodleWidgetView: View {
                     .accessibilityLabel(label)
             } else {
                 // 絵の枠と添え書きの高さは WidgetLayout と同じにする（アプリの紙の形がこの枠に合うように）。
+                // VoiceOver では、絵と添え書きを1つにまとめて読み、♡ のボタンは別に読む。
                 VStack(spacing: 0) {
                     Image(uiImage: image)
                         .resizable()
@@ -108,22 +127,42 @@ struct DoodleWidgetView: View {
                         .scaledToFit()
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .privacySensitive(entry.hideWhenLocked)
-                    HStack {
-                        Text("\(doodle.meta.from) ・ \(NoteTime.string(for: doodle.meta.sentAt, relativeTo: entry.date))")
+                        .accessibilityLabel(label)
+                    HStack(spacing: 4) {
+                        Text("\(doodle.meta.from) ・ \(NoteTime.string(for: doodle.meta.arrivesAt, relativeTo: entry.date))")
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(Color(uiColor: Palette.note))
                             .lineLimit(1)
+                            .accessibilityHidden(true)
                         Spacer(minLength: 0)
+                        if entry.canHeart {
+                            heartButton(for: doodle)
+                        }
                     }
                     .frame(height: WidgetLayout.footer, alignment: .bottom)
                 }
                 .padding(WidgetLayout.inset)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(label)
+                .accessibilityElement(children: .contain)
             }
         } else {
             emptyState
         }
+    }
+
+    /// ♡ のボタン。添え書きの段の右に置く。押せる所は記号より広くとる。
+    private func heartButton(for doodle: StoredDoodle) -> some View {
+        Button(intent: HeartIntent(doodleID: doodle.id)) {
+            Image(systemName: entry.hearted ? "heart.fill" : "heart")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Color(uiColor: InkColor.shu.swatchColor))
+                .widgetAccentable()
+                .frame(width: 28, height: 24, alignment: .bottomTrailing)
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("ハート")
+        .accessibilityValue(entry.hearted ? "送りました" : "")
+        .accessibilityHint(entry.hearted ? "押すと、外します" : "押すと、相手に届きます")
     }
 
     /// 白一色の場所（ロック画面・着色したホーム画面）では白い絵、ふだんは明暗に合わせた絵。要る1枚だけを作る。

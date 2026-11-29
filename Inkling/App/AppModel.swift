@@ -13,6 +13,8 @@ final class AppModel {
     private(set) var notice: String?
     /// この端末に、いま置かれているウィジェットの置き場所。まだ聞いていなければ nil。
     private(set) var placedWidgets: Set<WidgetPlacement>?
+    /// ふたりの一枚への返事（要件 F-5）。
+    private(set) var reactions: [StoredReaction] = []
     /// 宛先のグループ。ひとり使いは DoodleGroup.solo.id。
     var selectedGroupID: UUID {
         didSet { UserDefaults.standard.set(selectedGroupID.uuidString, forKey: Self.selectedKey) }
@@ -21,14 +23,22 @@ final class AppModel {
     var displayName: String {
         didSet { UserDefaults.standard.set(displayName, forKey: Self.nameKey) }
     }
+    /// 相手が「朝に届ける」と選んだときに届く、この端末の朝の時刻（0 時からの分。要件 F-21）。既定は 7:00。
+    var morningMinutes: Int {
+        didSet { UserDefaults.standard.set(morningMinutes, forKey: Self.morningKey) }
+    }
 
     private static let selectedKey = "selectedGroupID"
     private static let nameKey = "displayName"
+    private static let morningKey = "morningMinutes"
 
     init() {
-        selectedGroupID = UserDefaults.standard.string(forKey: Self.selectedKey).flatMap(UUID.init(uuidString:)) ?? DoodleGroup.solo.id
-        displayName = UserDefaults.standard.string(forKey: Self.nameKey) ?? ""
+        let defaults = UserDefaults.standard
+        selectedGroupID = defaults.string(forKey: Self.selectedKey).flatMap(UUID.init(uuidString:)) ?? DoodleGroup.solo.id
+        displayName = defaults.string(forKey: Self.nameKey) ?? ""
+        morningMinutes = defaults.object(forKey: Self.morningKey) as? Int ?? NoteTime.defaultMorningMinutes
         groups = GroupStore.standard?.load() ?? []
+        reactions = ReactionStore.standard?.all() ?? []
     }
 
     /// カップルのグループ（最初の版は1つだけ。要件 P-3）。
@@ -78,6 +88,7 @@ final class AppModel {
         status = snapshot.status
         me = snapshot.me
         groups = snapshot.groups
+        reactions = ReactionStore.standard?.all() ?? []
         notice = snapshot.notice ?? snapshot.lastError
         if cloudGroup(id: selectedGroupID)?.isPaired != true {
             // 相手が初めて参加したら、宛先をふたりに切り替える。
@@ -108,7 +119,55 @@ final class AppModel {
     private func makeProfile() -> CloudProfile {
         var sizes: [String: WidgetSizeRecord] = [:]
         for (placement, size) in ownWidgetSizes { sizes[placement.rawValue] = size }
-        return CloudProfile(name: displayName.trimmingCharacters(in: .whitespacesAndNewlines), widgetSizes: sizes)
+        return CloudProfile(
+            name: displayName.trimmingCharacters(in: .whitespacesAndNewlines),
+            widgetSizes: sizes,
+            morningMinutes: morningMinutes,
+            timeZone: TimeZone.current.identifier
+        )
+    }
+
+    // MARK: 返事（要件 F-5）
+
+    /// 相手とつながっているグループの一枚か（返事を付けられる・見られる一枚）。
+    func isShared(_ doodle: StoredDoodle) -> Bool {
+        cloudGroup(id: doodle.meta.groupID)?.isPaired == true
+    }
+
+    /// 自分がその一枚に付けているスタンプ。
+    func myReactions(to doodle: StoredDoodle) -> Set<ReactionKind> {
+        guard let me else { return [] }
+        return Set(reactions.filter { $0.doodleID == doodle.id && $0.fromID == me }.map(\.kind))
+    }
+
+    /// 相手がその一枚に付けたスタンプ（付けた順）。
+    func partnerReactions(to doodle: StoredDoodle) -> [ReactionKind] {
+        guard let me else { return [] }
+        return reactions
+            .filter { $0.doodleID == doodle.id && $0.fromID != me }
+            .sorted { $0.createdAt < $1.createdAt }
+            .map(\.kind)
+    }
+
+    /// スタンプを付ける・外す。画面は待たずに変え、iCloud には後ろで送る。
+    func toggleReaction(_ kind: ReactionKind, on doodle: StoredDoodle) {
+        guard let me, let groupID = doodle.meta.groupID, isShared(doodle) else { return }
+        let on = !myReactions(to: doodle).contains(kind)
+        let reaction = StoredReaction(doodleID: doodle.id, kind: kind, fromID: me, groupID: groupID, createdAt: .now)
+        reactions.removeAll { $0.id == reaction.id }
+        if on { reactions.append(reaction) }
+        Task { await CloudSync.shared.setReaction(kind, on: doodle, to: on) }
+    }
+
+    /// 相手の名前（その一枚のグループの、自分でないメンバー）。
+    func partnerName(for doodle: StoredDoodle) -> String {
+        cloudGroup(id: doodle.meta.groupID)?.partner(me: me)?.name ?? "相手"
+    }
+
+    /// 相手に「朝に届ける」ときの時刻（要件 F-21）。
+    func partnerMorning(after now: Date = .now) -> Date? {
+        guard let group = currentCloudGroup, group.isPaired else { return nil }
+        return group.partnerMorning(me: me, after: now)
     }
 
     func refreshWidget() {

@@ -203,7 +203,8 @@ final class CanvasModel: NSObject, PKCanvasViewDelegate {
 
     /// 投函。App Group に置き、ウィジェットを描き直させる。紙は白に戻し、描きかけも消す。
     /// 紙の一枚をまとめて deliver に渡す（綴りに残す・iCloud に送る）。渡せたら紙を白に戻す。
-    func post(canvasSize: CGSize, group: DoodleGroup, from: String, fromID: String?, deliver: (StoredDoodle) throws -> Void) -> StoredDoodle? {
+    /// deliverAt は、時刻を決めて送るときの届ける時刻（要件 F-21）。すぐ送るときは nil。
+    func post(canvasSize: CGSize, group: DoodleGroup, from: String, fromID: String?, deliverAt: Date? = nil, deliver: (StoredDoodle) throws -> Void) -> StoredDoodle? {
         let paper = CGRect(origin: .zero, size: canvasSize)
         // 紙の外にしかない線は送らない（紙の形を変えた後に、見えないまま届くのを防ぐ）。
         var drawing = canvas.drawing
@@ -224,7 +225,8 @@ final class CanvasModel: NSObject, PKCanvasViewDelegate {
                 canvasWidth: canvasSize.width,
                 canvasHeight: canvasSize.height,
                 texts: placed,
-                groupID: group.id
+                groupID: group.id,
+                deliverAt: deliverAt
             )
         )
         do {

@@ -3,16 +3,22 @@ import SwiftUI
 /// 描く画面の上に並べる、これまでの絵（要件 F-7）。新しい順。押すと描いた順に見られ、長押しで画像で保存・取り消し。
 /// 見出しや時刻の文字は出さない（時刻は再生の画面と VoiceOver で分かる）。まだ1枚も無ければ並び自体を出さない。
 /// ふたりで使うときは、相手の絵に朱の小さな ♡ を付ける（ふたりの画面の ♡ とそろえる）。取り消せるのは自分の絵だけ（要件 F-8）。
+/// 自分の絵に相手が返事をしたら、右下に朱の丸でそのスタンプを出す（要件 F-5）。
+/// 時刻を決めて送った自分の絵は、届くまで下に時刻を出す（要件 F-21）。相手の絵は通報できる（要件 F-9）。
 struct RecentStrip: View {
     let history: HistoryModel
     let me: String?
     let shared: Bool
+    /// 自分の絵ごとの、相手の返事（付けた順）。
+    var replies: [UUID: [ReactionKind]] = [:]
+    var partnerName = "相手"
     /// 紙から飛んでくる途中の絵。着くまで並びの中では隠しておく。
     var landingID: UUID?
     /// 着いたばかりの絵。✓ を少しだけ出す。
     var checkedID: UUID?
     var onOpen: (StoredDoodle) -> Void
     var onRemove: (StoredDoodle) -> Void
+    var onReport: (StoredDoodle) -> Void = { _ in }
 
     static let height: CGFloat = 64
 
@@ -34,9 +40,12 @@ struct RecentStrip: View {
                             height: Self.height,
                             onWidget: doodle.id == history.latestID,
                             fromPartner: shared && !doodle.meta.isMine(me: me),
+                            replies: replies[doodle.id] ?? [],
+                            partnerName: partnerName,
                             checked: doodle.id == checkedID,
                             onOpen: onOpen,
-                            onRemove: onRemove
+                            onRemove: onRemove,
+                            onReport: onReport
                         )
                         .opacity(doodle.id == landingID ? 0 : 1)
                     }
@@ -59,10 +68,14 @@ private struct RecentCard: View {
     let onWidget: Bool
     /// 相手が描いた絵か。
     let fromPartner: Bool
+    /// 自分の絵への、相手の返事。
+    let replies: [ReactionKind]
+    let partnerName: String
     /// 送ったばかりの絵か（✓ を出す）。
     let checked: Bool
     var onOpen: (StoredDoodle) -> Void
     var onRemove: (StoredDoodle) -> Void
+    var onReport: (StoredDoodle) -> Void
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.displayScale) private var displayScale
 
@@ -92,6 +105,20 @@ private struct RecentCard: View {
                             .offset(x: -4, y: 4)
                     }
                 }
+                // 相手の返事。いちばん新しいスタンプを、朱の丸に抜いて出す。
+                .overlay(alignment: .bottomTrailing) {
+                    if let reply = replies.last {
+                        Badge(symbol: reply.symbol, color: Color(uiColor: InkColor.shu.swatchColor), filled: true)
+                            .offset(x: 5, y: 5)
+                    }
+                }
+                // 時刻を決めて送り、まだ届いていない絵。届く時刻を下に出す。
+                .overlay(alignment: .bottom) {
+                    if let deliverAt = doodle.meta.deliverAt, !fromPartner, doodle.meta.isWaiting(at: .now) {
+                        WaitingBadge(time: NoteTime.upcoming(deliverAt, relativeTo: .now))
+                            .offset(y: 6)
+                    }
+                }
                 // 送ったばかりの印。
                 .overlay(alignment: .topTrailing) {
                     if checked {
@@ -107,14 +134,53 @@ private struct RecentCard: View {
             ShareLink(item: DoodlePhoto(doodle: doodle), preview: SharePreview("\(doodle.meta.from) からの絵", image: Image(uiImage: image))) {
                 Label("画像で保存", systemImage: "square.and.arrow.down")
             }
-            if !fromPartner {
+            if fromPartner {
+                Button("通報する", systemImage: "exclamationmark.bubble", role: .destructive) {
+                    onReport(doodle)
+                }
+            } else {
                 Button("取り消す", systemImage: "trash", role: .destructive) {
                     onRemove(doodle)
                 }
             }
         }
-        .accessibilityLabel(doodle.meta.accessibilityText(relativeTo: .now) + (onWidget ? "。ウィジェットに表示中" : ""))
+        .accessibilityLabel(accessibilityText)
         .accessibilityHint("押すと、描いた順に見られます")
+    }
+}
+
+private extension RecentCard {
+    var accessibilityText: String {
+        var text = doodle.meta.accessibilityText(relativeTo: .now)
+        if let deliverAt = doodle.meta.deliverAt, !fromPartner, doodle.meta.isWaiting(at: .now) {
+            text += "。\(NoteTime.upcoming(deliverAt, relativeTo: .now)) に届きます"
+        }
+        if !replies.isEmpty {
+            text += "。\(partnerName) からの返事：\(replies.map(\.name).joined(separator: "、"))"
+        }
+        if onWidget { text += "。ウィジェットに表示中" }
+        return text
+    }
+}
+
+/// 届くのを待っている絵の下に出す、届く時刻。
+private struct WaitingBadge: View {
+    let time: String
+
+    var body: some View {
+        HStack(spacing: 2) {
+            Image(systemName: "clock")
+            Text(time)
+        }
+            .font(.system(size: 9, weight: .semibold))
+            .lineLimit(1)
+            .foregroundStyle(Color("AccentColor"))
+            .padding(.horizontal, 6)
+            .frame(height: 16)
+            .background(Color(uiColor: Palette.paper), in: .capsule)
+            .shadow(color: .black.opacity(0.12), radius: 1.5, y: 0.5)
+            .fixedSize()
+            .accessibilityHidden(true)
     }
 }
 

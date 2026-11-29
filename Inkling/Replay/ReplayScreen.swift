@@ -4,9 +4,12 @@ import UIKit
 import UniformTypeIdentifiers
 
 /// 届いた一枚。開くとすぐ描いた順の再生が始まり、もう一度も見られる（要件 F-6・F-17）。
+/// 相手の一枚には、スタンプで返事ができ（要件 F-5）、通報もできる（要件 F-9）。自分の一枚には、相手の返事を出す。
 struct ReplayScreen: View {
     let doodle: StoredDoodle
     @State private var run = 0
+    @State private var reporting: StoredDoodle?
+    @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -25,6 +28,14 @@ struct ReplayScreen: View {
                     .shadow(color: .black.opacity(0.10), radius: 18, y: 8)
                     .accessibilityElement()
                     .accessibilityLabel(doodle.meta.accessibilityText(relativeTo: .now))
+
+                if fromPartner {
+                    ReactionButtons(selected: app.myReactions(to: doodle)) { kind in
+                        app.toggleReaction(kind, on: doodle)
+                    }
+                } else if !partnerReactions.isEmpty {
+                    ReceivedReactions(kinds: partnerReactions, from: app.partnerName(for: doodle))
+                }
 
                 // ボタンは記号だけ（名前は VoiceOver で読める）。
                 HStack(spacing: 16) {
@@ -64,9 +75,22 @@ struct ReplayScreen: View {
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                if fromPartner {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Menu("その他", systemImage: "ellipsis") {
+                            Button("通報する", systemImage: "exclamationmark.bubble", role: .destructive) {
+                                reporting = doodle
+                            }
+                        }
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("閉じる", systemImage: "xmark") { dismiss() }
                 }
+            }
+            .reportDialog(for: $reporting) { left in
+                // 解除したら、この一枚はもう無いので閉じる。
+                if left { dismiss() }
             }
         }
     }
@@ -74,8 +98,88 @@ struct ReplayScreen: View {
 
 private extension ReplayScreen {
     var title: String {
-        let time = NoteTime.string(for: doodle.meta.sentAt, relativeTo: .now)
+        let time = NoteTime.string(for: doodle.meta.arrivesAt, relativeTo: .now)
         return doodle.meta.fromID == nil ? time : "\(doodle.meta.from) ・ \(time)"
+    }
+
+    /// 相手とつながっているグループの、相手が描いた一枚か。
+    var fromPartner: Bool {
+        app.isShared(doodle) && !doodle.meta.isMine(me: app.me)
+    }
+
+    /// 自分の一枚に相手が付けたスタンプ。
+    var partnerReactions: [ReactionKind] {
+        guard app.isShared(doodle), doodle.meta.isMine(me: app.me) else { return [] }
+        return app.partnerReactions(to: doodle)
+    }
+}
+
+/// 相手の一枚への返事（要件 F-5）。♡・笑・ありがと の3つ。押すと付き、もう一度押すと外れる。
+/// 付けたスタンプは朱の地にする。カップルは ♡ が中心なので、♡ を先頭に置く（要件 G-3）。
+struct ReactionButtons: View {
+    let selected: Set<ReactionKind>
+    var onToggle: (ReactionKind) -> Void
+    @State private var tapped = 0
+
+    var body: some View {
+        GlassEffectContainer(spacing: 16) {
+            HStack(spacing: 16) {
+                ForEach(ReactionKind.allCases) { kind in
+                    button(kind)
+                }
+            }
+        }
+        .sensoryFeedback(.selection, trigger: tapped)
+    }
+
+    @ViewBuilder
+    private func button(_ kind: ReactionKind) -> some View {
+        let on = selected.contains(kind)
+        let button = Button {
+            tapped += 1
+            onToggle(kind)
+        } label: {
+            Image(systemName: kind.symbol)
+                .font(.title3)
+                .frame(width: 28, height: 28)
+        }
+        .buttonBorderShape(.circle)
+        .controlSize(.extraLarge)
+        .accessibilityLabel(kind.name)
+        .accessibilityAddTraits(on ? .isSelected : [])
+        .accessibilityHint(on ? "押すと、外します" : "押すと、相手に返事が届きます")
+        .accessibilityShowsLargeContentViewer {
+            Label(kind.name, systemImage: kind.symbol)
+        }
+        if on {
+            // 朱は明るい表示の色を使う（暗い表示の薄い朱に白い記号では見えにくいため）。
+            button
+                .buttonStyle(.glassProminent)
+                .tint(Color(uiColor: InkColor.shu.inkColor))
+        } else {
+            button
+                .buttonStyle(.glass)
+                .foregroundStyle(Color(uiColor: InkColor.shu.swatchColor))
+        }
+    }
+}
+
+/// 自分の一枚に相手が付けたスタンプ。記号だけを朱で並べる（押せない）。
+struct ReceivedReactions: View {
+    let kinds: [ReactionKind]
+    let from: String
+
+    var body: some View {
+        HStack(spacing: 10) {
+            ForEach(kinds) { kind in
+                Image(systemName: kind.symbol)
+            }
+        }
+        .font(.title2)
+        .foregroundStyle(Color(uiColor: InkColor.shu.swatchColor))
+        .frame(height: 44)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(from) からの返事：\(kinds.map(\.name).joined(separator: "、"))")
     }
 }
 

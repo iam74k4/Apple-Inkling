@@ -9,6 +9,16 @@ struct InkToolbar: View {
     @Bindable var model: CanvasModel
     var onText: () -> Void
     var onPost: () -> Void
+    /// 時刻を決めて送る道（要件 F-21）。ふたりのときだけ。送るボタンを長押しすると出る。
+    var schedule: Schedule?
+
+    /// 時刻を決めて送る道。
+    struct Schedule {
+        /// 「朝に届ける」の時刻（相手が決めた朝の時刻を、相手の土地で数えたもの）。
+        var morning: Date
+        var onMorning: () -> Void
+        var onPickTime: () -> Void
+    }
 
     private static let target: CGFloat = 44
 
@@ -57,12 +67,32 @@ struct InkToolbar: View {
             Label("送る", systemImage: "paperplane.fill")
         }
         if model.hasContent {
-            button
+            let prominent = button
                 .buttonStyle(.glassProminent)
                 .tint(Color("AccentColor"))
+            if let schedule {
+                // 押すとすぐ送る。長押しで、届ける時刻を選べる（要件 F-21）。
+                prominent
+                    .contextMenu { scheduleMenu(schedule) }
+                    .accessibilityHint("長押しで、届ける時刻を選べます")
+                    .accessibilityAction(named: "朝に届ける", schedule.onMorning)
+                    .accessibilityAction(named: "時刻を決めて送る", schedule.onPickTime)
+            } else {
+                prominent
+            }
         } else {
             button.buttonStyle(.glass)
         }
+    }
+
+    @ViewBuilder
+    private func scheduleMenu(_ schedule: Schedule) -> some View {
+        Button(action: schedule.onMorning) {
+            Text("朝に届ける")
+            Text(NoteTime.upcoming(schedule.morning, relativeTo: .now))
+            Image(systemName: "sunrise")
+        }
+        Button("時刻を決める", systemImage: "clock", action: schedule.onPickTime)
     }
 
     private func colorButton(_ ink: InkColor) -> some View {

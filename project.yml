@@ -33,7 +33,7 @@ targets:
         - InklingTests
     # aps-environment: ウィジェットのプッシュ（WidgetPushHandler）と、iCloud の変更の知らせ（CKSyncEngine）のため。
     # application-groups: ウィジェット（別のプロセス）に最新の一枚を渡す共有の領域。ID は Config/Base.xcconfig の APP_GROUP_ID。
-    # icloud: 一枚を置く共有ゾーン（要件 T-2）。データベースを開くのはアプリだけ（要件 T-26）なので、ウィジェットには付けない。
+    # icloud: 一枚を置く共有ゾーン（要件 T-2）。同期の控え（CKSyncEngine）を開くのはアプリだけ（要件 T-26）。
     entitlements:
       path: Inkling/Inkling.entitlements
       properties:
@@ -74,12 +74,17 @@ targets:
       - path: InklingWidgets/Info.plist
         buildPhase: none
       - path: Shared
+    # icloud: ウィジェットの ♡ ボタン（要件 T-13）が、返事の記録1つを iCloud に直に書くため。同期の控えは開かない（要件 T-26）。
     entitlements:
       path: InklingWidgets/InklingWidgets.entitlements
       properties:
         aps-environment: development
         com.apple.security.application-groups:
           - $(APP_GROUP_ID)
+        com.apple.developer.icloud-container-identifiers:
+          - $(CLOUDKIT_CONTAINER_ID)
+        com.apple.developer.icloud-services:
+          - CloudKit
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(APP_BUNDLE_ID).Widgets

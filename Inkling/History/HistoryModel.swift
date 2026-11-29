@@ -17,16 +17,31 @@ final class HistoryModel {
     var groupID: UUID = DoodleGroup.solo.id {
         didSet { if groupID != oldValue { reload() } }
     }
+    /// 自分の iCloud のユーザーの記録の名前。相手の一枚と自分の一枚を見分ける。
+    var me: String? {
+        didSet { if me != oldValue { reload() } }
+    }
+    /// まだ届いていない相手の一枚のうち、いちばん早く届く時刻（要件 F-21・T-38）。その時刻に並べ直す。
+    private(set) var nextArrival: Date?
 
     init(store: HistoryStore? = .standard) {
         self.store = store
         reload()
     }
 
-    func reload() {
+    /// 相手が時刻を決めて送った一枚は、その時刻まで並べない。自分の一枚は送った順、相手の一枚は届いた順に並べる。
+    func reload(now: Date = .now) {
         let groupID = groupID
-        items = (store?.all() ?? []).filter { ($0.meta.groupID ?? DoodleGroup.solo.id) == groupID }
-        latestID = SharedStore.loadLatest()?.id
+        let me = me
+        let inGroup = (store?.all() ?? []).filter { ($0.meta.groupID ?? DoodleGroup.solo.id) == groupID }
+        items = inGroup
+            .filter { $0.meta.isVisible(me: me, at: now) }
+            .sorted { $0.meta.sortDate(me: me) > $1.meta.sortDate(me: me) }
+        nextArrival = inGroup
+            .filter { !$0.meta.isVisible(me: me, at: now) }
+            .compactMap(\.meta.deliverAt)
+            .min()
+        latestID = SharedStore.doodle(at: now)?.id
     }
 
     /// 投函した一枚を綴りに残す。残せなければ投函しない（相手にだけ届いて、自分の綴りに無い、を防ぐ）。
@@ -53,7 +68,7 @@ final class HistoryModel {
 
     /// ウィジェットの印を付け直す。
     func refreshLatest() {
-        latestID = SharedStore.loadLatest()?.id
+        latestID = SharedStore.doodle(at: .now)?.id
     }
 
     func clearError() {
