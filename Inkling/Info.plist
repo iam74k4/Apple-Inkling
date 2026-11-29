@@ -4,6 +4,14 @@
 <dict>
 	<key>InklingAppGroup</key>
 	<string>$(APP_GROUP_ID)</string>
+	<key>InklingCloudContainer</key>
+	<string>$(CLOUDKIT_CONTAINER_ID)</string>
+	<key>CKSharingSupported</key>
+	<true/>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>remote-notification</string>
+	</array>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>

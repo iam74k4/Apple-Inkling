@@ -74,35 +74,33 @@ struct TextEditorSheet: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 14) {
-                // 紙に置いたときと同じ書体・大きさ・色で見せる（シートで紙が隠れても、置く前に分かるように）。
-                Text(item.text.isEmpty ? "ここに文字が出ます" : item.text)
-                    .font(.custom(TextFont.name, fixedSize: min(item.size.points, 36)))
-                    .foregroundStyle(item.text.isEmpty ? Color(uiColor: Palette.note) : Color(uiColor: item.color.swatchColor))
-                    .multilineTextAlignment(.center)
-                    .lineLimit(2)
-                    .minimumScaleFactor(0.6)
-                    .frame(maxWidth: .infinity, minHeight: 56)
-                    .padding(.horizontal, 12)
-                    .background(Color(uiColor: Palette.paper), in: .rect(cornerRadius: 14))
-                    .accessibilityHidden(true)
-
+                // 入力欄そのものを、紙に置いたときと同じ書体・大きさ・色で見せる（見本と入力欄に同じ文字が2回出ないように）。
                 HStack(alignment: .firstTextBaseline) {
                     TextField("文字を打つ", text: $item.text, axis: .vertical)
+                        .font(.custom(TextFont.name, fixedSize: min(item.size.points, 32)))
+                        .foregroundStyle(Color(uiColor: item.color.swatchColor))
                         .lineLimit(1...3)
                         .focused($focused)
                     // 字数の上限は、変換中の日本語を切らないように、打っている間は数を見せるだけにする。置くときに切る。
-                    Text("\(item.text.count)/\(TextItem.maxLength)")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(item.text.count > TextItem.maxLength ? Color.red : Color.secondary)
-                        .accessibilityLabel("\(item.text.count)字。\(TextItem.maxLength)字まで")
+                    // 数は上限が近づいたときだけ出す。
+                    if item.text.count > TextItem.maxLength - 10 {
+                        Text("\(item.text.count)/\(TextItem.maxLength)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(item.text.count > TextItem.maxLength ? Color.red : Color.secondary)
+                            .accessibilityLabel("\(item.text.count)字。\(TextItem.maxLength)字まで")
+                    }
                 }
-                .padding(12)
-                .background(Color(uiColor: .secondarySystemBackground), in: .rect(cornerRadius: 12))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .frame(minHeight: 64)
+                .background(Color(uiColor: Palette.paper), in: .rect(cornerRadius: 14))
 
                 HStack(spacing: 12) {
                     Picker("大きさ", selection: $item.size) {
                         ForEach(TextSize.allCases) { size in
-                            Text(size.label).tag(size)
+                            Label(size.label, systemImage: size.symbol)
+                                .labelStyle(.iconOnly)
+                                .tag(size)
                         }
                     }
                     .pickerStyle(.segmented)
@@ -136,7 +134,6 @@ struct TextEditorSheet: View {
                 // 打っている途中の文字も描きかけに残す（要件 F-12）。
                 model.editingDraft = newValue
             }
-            .navigationTitle(isEditingExisting ? "文字を直す" : "文字を置く")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -153,10 +150,14 @@ struct TextEditorSheet: View {
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button(isEditingExisting ? "直す" : "置く", systemImage: "checkmark") {
+                    Button {
                         handled = true
                         model.commitText(item)
+                    } label: {
+                        Image(systemName: "checkmark")
+                            .foregroundStyle(Color("OnAccent"))
                     }
+                    .accessibilityLabel(isEditingExisting ? "直す" : "置く")
                     .buttonStyle(.glassProminent)
                     .tint(Color("AccentColor"))
                 }

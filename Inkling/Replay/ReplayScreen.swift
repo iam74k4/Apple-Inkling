@@ -15,7 +15,9 @@ struct ReplayScreen: View {
 
     var body: some View {
         NavigationStack {
+            // 紙とボタンを画面の真ん中に寄せる（下の半分が空かないように）。
             VStack(spacing: 20) {
+                Spacer(minLength: 0)
                 ReplayCanvas(doodle: doodle, run: run, animated: !reduceMotion)
                     .aspectRatio(doodle.meta.canvasSize.width / max(doodle.meta.canvasSize.height, 1), contentMode: .fit)
                     .background(Color(uiColor: Palette.paper))
@@ -24,26 +26,29 @@ struct ReplayScreen: View {
                     .accessibilityElement()
                     .accessibilityLabel(doodle.meta.accessibilityText(relativeTo: .now))
 
-                Text("\(doodle.meta.from) ・ \(doodle.meta.sentAt.formatted(date: .abbreviated, time: .shortened))")
-                    .font(.footnote)
-                    .foregroundStyle(Color(uiColor: Palette.note))
-
-                HStack(spacing: 12) {
-                    Button("描いた順に見る", systemImage: "play.fill") {
+                // ボタンは記号だけ（名前は VoiceOver で読める）。
+                HStack(spacing: 16) {
+                    Button {
                         run += 1
+                    } label: {
+                        Image(systemName: "play.fill")
+                            .frame(width: 28, height: 28)
                     }
-                    .buttonStyle(.glass)
-
+                    .accessibilityLabel("もう一度見る")
                     // 画像で保存（写真に保存・共有）は無料（要件 F-11）。大きな画像は、押して共有するときに作る。
                     ShareLink(
                         item: DoodlePhoto(doodle: doodle),
-                        preview: SharePreview("\(doodle.meta.from) からの落書き", image: thumbnail ?? Image(systemName: "scribble"))
+                        preview: SharePreview("\(doodle.meta.from) からの絵", image: thumbnail ?? Image(systemName: "scribble"))
                     ) {
-                        Label("画像で保存", systemImage: "square.and.arrow.down")
+                        Image(systemName: "square.and.arrow.down")
+                            .frame(width: 28, height: 28)
                     }
-                    .buttonStyle(.glass)
+                    .accessibilityLabel("画像で保存")
                 }
-                .controlSize(.large)
+                .font(.title3)
+                .buttonStyle(.glass)
+                .buttonBorderShape(.circle)
+                .controlSize(.extraLarge)
 
                 Spacer(minLength: 0)
             }
@@ -55,7 +60,8 @@ struct ReplayScreen: View {
                 let image = DrawingRenderer.photo(of: doodle.drawing, texts: doodle.meta.texts, canvasSize: doodle.meta.canvasSize, scale: 1)
                 thumbnail = Image(uiImage: image)
             }
-            .navigationTitle("\(doodle.meta.from)の一枚")
+            // 題名は時刻だけ。ふたりの絵（送り主の ID がある絵）は送り主の名前も添える。
+            .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -63,6 +69,13 @@ struct ReplayScreen: View {
                 }
             }
         }
+    }
+}
+
+private extension ReplayScreen {
+    var title: String {
+        let time = NoteTime.string(for: doodle.meta.sentAt, relativeTo: .now)
+        return doodle.meta.fromID == nil ? time : "\(doodle.meta.from) ・ \(time)"
     }
 }
 

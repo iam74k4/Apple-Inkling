@@ -6,6 +6,10 @@ APP_BUNDLE_ID = $(ORG_PREFIX).Inkling
 // アプリとウィジェットが最新の一枚を受け渡す共有の領域。Info.plist の InklingAppGroup からコードに渡す（ID を二か所に書かない）。
 APP_GROUP_ID = group.$(APP_BUNDLE_ID)
 
+// 一枚を置く iCloud のコンテナ（要件 T-2）。Info.plist の InklingCloudContainer からコードに渡す。
+// コンテナの ID は一度作ると消せないので、アプリの名前が変わっても、この ID は変えない（要件 S-1）。
+CLOUDKIT_CONTAINER_ID = iCloud.$(APP_BUNDLE_ID)
+
 MARKETING_VERSION = 0.1.0
 CURRENT_PROJECT_VERSION = 1
 

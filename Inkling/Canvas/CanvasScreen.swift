@@ -3,29 +3,47 @@ import SwiftUI
 import WidgetKit
 
 /// 描く画面（最初の画面）。
-/// 上から、綴り（新しい順の一枚）→ 紙（相手のウィジェットの形）→ ウィジェットの形の切り替え → 道具の帯（Liquid Glass）。
-/// 上のバーの真ん中には宛先（グループ）を出す（要件 G-5。試作はひとり使いだけ）。
+/// 上から、これまでの絵（新しい順）→ 紙（相手のウィジェットの形）→ 見え方の見本と紙の形 → 道具の帯（Liquid Glass）。
+/// 上のバーの真ん中には宛先（グループ）を出し、押すと切り替えられる（要件 G-5）。
 struct CanvasScreen: View {
+    @Environment(AppModel.self) private var app
     @State private var model = CanvasModel()
     @State private var history = HistoryModel()
     @State private var replaying: StoredDoodle?
     @State private var removing: StoredDoodle?
-    @State private var lastPosted: StoredDoodle?
-    @State private var showingPostedNotice = false
     @State private var postCount = 0
+    /// 送った絵が、紙から上の並びへ飛んでいく途中の絵（要件 F-18）。
+    @State private var flying: FlyingDoodle?
+    /// 並びに着いたばかりの絵。✓ を少しだけ出す。
+    @State private var checkedID: UUID?
+    /// 紙の枠（描く画面の中の座標）。飛ぶ絵の出発点。
+    @State private var paperFrame: CGRect = .zero
     @State private var showingSettings = false
+    @State private var showingPairing = false
     @State private var paperSize: CGSize = .zero
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.displayScale) private var displayScale
 
-    private let group = DoodleGroup.solo
+    private var group: DoodleGroup { app.currentGroup }
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 14) {
-                RecentStrip(history: history, onOpen: { replaying = $0 }, onRemove: { removing = $0 })
+                RecentStrip(
+                    history: history,
+                    me: app.me,
+                    shared: group.kind != .solo,
+                    landingID: flying?.id,
+                    checkedID: checkedID,
+                    onOpen: { replaying = $0 },
+                    onRemove: { removing = $0 }
+                )
                 paper
             }
+            .coordinateSpace(.named(Self.space))
+            .overlay(alignment: .topLeading) { flyingView }
             .padding(.horizontal, 20)
             .padding(.top, 4)
             .padding(.bottom, 8)
@@ -37,7 +55,6 @@ struct CanvasScreen: View {
                     .padding(.horizontal, 16)
                     .padding(.bottom, 8)
             }
-            .overlay(alignment: .top) { postedNotice }
             .sensoryFeedback(.success, trigger: postCount)
             .sheet(item: $replaying) { doodle in
                 ReplayScreen(doodle: doodle)
@@ -49,31 +66,23 @@ struct CanvasScreen: View {
             .sheet(isPresented: $showingSettings) {
                 SettingsScreen()
             }
-            .confirmationDialog(
-                "紙の形を変えますか？",
-                isPresented: Binding(get: { model.pendingShape != nil }, set: { if !$0 { model.pendingShape = nil } }),
-                titleVisibility: .visible
-            ) {
-                Button("変える") { model.confirmShapeChange() }
-                Button("やめる", role: .cancel) { model.pendingShape = nil }
-            } message: {
-                Text("紙からはみ出した線は、相手に送られません。")
+            .sheet(isPresented: $showingPairing) {
+                PairingScreen()
             }
             .confirmationDialog(
-                "この一枚を取り消しますか？",
+                "この絵を取り消しますか？",
                 isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
                 titleVisibility: .visible,
                 presenting: removing
             ) { doodle in
-                Button("取り消す", role: .destructive) { history.remove(doodle) }
+                Button("取り消す", role: .destructive) { remove(doodle) }
                 Button("やめる", role: .cancel) {}
             } message: { _ in
-                Text(group.kind == .solo
-                     ? "綴りとウィジェットから消えます。"
-                     : "相手の綴りとウィジェットからも消えます。相手がもう見ているかもしれません。")
+                // ふたりの絵は相手の画面からも消えるので、そのときだけ一言添える。
+                if group.kind != .solo { Text("相手の画面からも消えます。") }
             }
             .alert(
-                "投函できませんでした",
+                "送れませんでした",
                 isPresented: Binding(get: { model.lastError != nil }, set: { if !$0 { model.clearError() } })
             ) {
                 Button("OK") { model.clearError() }
@@ -81,12 +90,42 @@ struct CanvasScreen: View {
                 Text(model.lastError ?? "")
             }
             .alert(
-                "うまくいきませんでした",
+                "取り消せませんでした",
                 isPresented: Binding(get: { history.lastError != nil }, set: { if !$0 { history.clearError() } })
             ) {
                 Button("OK") { history.clearError() }
             } message: {
                 Text(history.lastError ?? "")
+            }
+            // 相手が解除した・参加できなかった、などの知らせ（招待の画面を開いていないときだけ）。
+            .alert(
+                "お知らせ",
+                isPresented: Binding(get: { app.notice != nil && !showingPairing }, set: { if !$0 { app.clearNotice() } })
+            ) {
+                Button("OK") { app.clearNotice() }
+            } message: {
+                Text(app.notice ?? "")
+            }
+            .task {
+                history.groupID = app.selectedGroupID
+                await app.refreshPlacedWidgets()
+                await app.reload()
+                history.groupID = app.selectedGroupID
+                model.useRecipientSizes(app.recipientWidgetSizes)
+                app.pushProfile()
+            }
+            // iCloud から一枚・グループが変わったら、すぐ画面を変える（要件 R-1・T-29）。
+            .onReceive(NotificationCenter.default.publisher(for: .cloudDidChange)) { _ in
+                Task {
+                    await app.reload()
+                    history.groupID = app.selectedGroupID
+                    history.reload()
+                    model.useRecipientSizes(app.recipientWidgetSizes)
+                }
+            }
+            .onChange(of: app.selectedGroupID) { _, newValue in
+                history.groupID = newValue
+                model.useRecipientSizes(app.recipientWidgetSizes)
             }
             // ウィジェットを押したときは、その一枚を描いた順に見せる（要件 F-20）。
             .onOpenURL { url in
@@ -96,11 +135,18 @@ struct CanvasScreen: View {
             .onChange(of: scenePhase) { _, phase in
                 switch phase {
                 case .active:
-                    // ウィジェットを置いたり大きさを変えたりした後に戻ってきたとき、紙の形を合わせ直す。
-                    model.refreshMeasuredSizes()
                     history.reload()
+                    // ウィジェットを置いたり外したりした後に戻ってきたとき、紙の形を合わせ直し、
+                    // 自分のウィジェットが変わっていれば相手に渡す（要件 D-2・T-30）。
+                    Task {
+                        await app.refreshPlacedWidgets()
+                        model.useRecipientSizes(app.recipientWidgetSizes)
+                        app.pushProfile()
+                    }
                     // アプリを開いたときにも、ウィジェットを描き直させる（要件 T-12）。
                     WidgetCenter.shared.reloadAllTimelines()
+                    // 開いている間に届いた一枚は、待たずに取りに行く（要件 R-1）。
+                    Task { await CloudSync.shared.refresh() }
                 case .background:
                     model.saveDraftNow()
                 default:
@@ -115,16 +161,16 @@ struct CanvasScreen: View {
     /// 紙と、そのすぐ下の形の切り替えを1つにまとめ、残りの場所の真ん中に置く。
     private var paper: some View {
         GeometryReader { proxy in
-            let rowHeight: CGFloat = 44
+            let rowHeight: CGFloat = 48
             let size = Self.fit(model.paperAspect, in: CGSize(width: proxy.size.width, height: max(proxy.size.height - rowHeight - 12, 0)))
             VStack(spacing: 12) {
                 PaperCanvas(canvas: model.canvas)
                     .frame(width: size.width, height: size.height)
                     .overlay {
                         if !model.hasContent {
-                            Text("ここに指で描く")
-                                .font(.callout)
-                                .foregroundStyle(Color(uiColor: Palette.note))
+                            Image(systemName: "hand.draw")
+                                .font(.system(size: 34, weight: .light))
+                                .foregroundStyle(Color(uiColor: Palette.note).opacity(0.6))
                                 .allowsHitTesting(false)
                                 .accessibilityHidden(true)
                         }
@@ -135,8 +181,9 @@ struct CanvasScreen: View {
                     .background(Color(uiColor: Palette.paper))
                     .clipShape(.rect(cornerRadius: 26, style: .continuous))
                     .shadow(color: .black.opacity(0.10), radius: 18, y: 8)
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.space)) } action: { paperFrame = $0 }
                     .accessibilityElement(children: .contain)
-                    .accessibilityLabel("落書きの紙")
+                    .accessibilityLabel("描く紙")
                 shapeRow
                     .frame(width: max(size.width, 240), height: rowHeight)
             }
@@ -146,22 +193,25 @@ struct CanvasScreen: View {
         }
     }
 
-    /// ウィジェットの形の切り替え。紙のすぐ下に置き、いまの形がひと目で分かるようにする（要件 D-2）。
+    /// 紙のすぐ下の段。左に宛先のウィジェットでの見え方の見本、右に紙の形の切り替え（要件 D-2）。
     private var shapeRow: some View {
         HStack(spacing: 12) {
-            Label(group.kind == .solo ? "自分のウィジェットの形" : "相手のウィジェットの形", systemImage: "rectangle.on.rectangle")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-            Spacer(minLength: 0)
-            Picker("ウィジェットの形", selection: Binding(get: { model.shape }, set: { model.requestShape($0) })) {
+            RecipientPreviewRow(
+                model: model,
+                placements: app.recipientWidgetSizes,
+                paperSize: paperSize,
+                solo: group.kind == .solo
+            )
+            Picker("紙の形", selection: Binding(get: { model.shape }, set: { model.requestShape($0) })) {
                 ForEach(PaperShape.allCases) { shape in
-                    Text(shape.label).tag(shape)
+                    Label(shape.label, systemImage: shape.symbol)
+                        .labelStyle(.iconOnly)
+                        .tag(shape)
                 }
             }
             .pickerStyle(.segmented)
-            .frame(maxWidth: 160)
+            .frame(maxWidth: 150)
+            .accessibilityLabel(group.kind == .solo ? "紙の形（自分のウィジェットの形）" : "紙の形（相手のウィジェットの形）")
         }
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
     }
@@ -171,15 +221,29 @@ struct CanvasScreen: View {
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
         ToolbarItem(placement: .principal) {
-            VStack(spacing: 0) {
-                Text("\(group.name)へ")
-                    .font(.headline)
-                Text(group.kind.label)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+            Menu {
+                Picker("宛先", selection: Binding(get: { app.selectedGroupID }, set: { app.selectedGroupID = $0 })) {
+                    ForEach(app.destinations) { destination in
+                        Label(destination.name, systemImage: destination.kind == .solo ? "person" : "heart")
+                            .tag(destination.id)
+                    }
+                }
+                Divider()
+                Button(app.couple?.isPaired == true ? "ふたりの設定" : "ふたりで使う…", systemImage: "person.2") {
+                    showingPairing = true
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Text("\(group.name)へ")
+                        .font(.headline)
+                    Image(systemName: "chevron.down")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.secondary)
+                }
+                .foregroundStyle(.primary)
             }
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("宛先：\(group.name)、\(group.kind.label)")
+            .accessibilityLabel("宛先：\(group.name)")
+            .accessibilityHint("押すと、宛先を切り替えられます")
         }
         ToolbarItemGroup(placement: .topBarTrailing) {
             Button("ひとつ戻す", systemImage: "arrow.uturn.backward", action: model.undo)
@@ -190,44 +254,98 @@ struct CanvasScreen: View {
         }
     }
 
-    /// 投函の後に、上から少しだけ出す知らせ。「見る」で、投函した一枚を描いた順に見られる。
+    // MARK: 送ったときの動き（要件 F-18）
+
+    private static let space = "canvas"
+
+    /// 紙から上の並びへ飛んでいく絵。文字の知らせは出さない。
+    struct FlyingDoodle: Identifiable {
+        let id: UUID
+        let image: UIImage
+        var frame: CGRect
+        var corner: CGFloat
+    }
+
     @ViewBuilder
-    private var postedNotice: some View {
-        if showingPostedNotice, let lastPosted {
-            HStack(spacing: 12) {
-                Label("投函しました", systemImage: "checkmark.circle.fill")
-                    .font(.subheadline.weight(.semibold))
-                Button("見る") {
-                    showingPostedNotice = false
-                    replaying = lastPosted
-                }
-                .buttonStyle(.glass)
-                .controlSize(.small)
+    private var flyingView: some View {
+        if let flying {
+            Image(uiImage: flying.image)
+                .resizable()
+                .scaledToFit()
+                .padding(flying.corner / 2)
+                .frame(width: flying.frame.width, height: flying.frame.height)
+                .background(Color(uiColor: Palette.paper), in: .rect(cornerRadius: flying.corner, style: .continuous))
+                .shadow(color: .black.opacity(0.12), radius: flying.corner, y: flying.corner / 3)
+                .offset(x: flying.frame.minX, y: flying.frame.minY)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+    }
+
+    /// 送った絵を、紙の位置から並びの先頭（新しい絵が入る所）まで飛ばし、着いたら ✓ を少しだけ出す。
+    private func fly(_ doodle: StoredDoodle) {
+        guard !reduceMotion, paperFrame.width > 0 else {
+            showCheck(doodle.id)
+            return
+        }
+        let image = DrawingRenderer.image(
+            of: doodle.drawing,
+            texts: doodle.meta.texts,
+            canvasSize: doodle.meta.canvasSize,
+            fitting: paperFrame.size,
+            displayScale: displayScale,
+            style: colorScheme == .dark ? .dark : .light
+        )
+        let target = CGRect(origin: CGPoint(x: 0, y: 2), size: RecentStrip.cardSize(for: doodle))
+        flying = FlyingDoodle(id: doodle.id, image: image, frame: paperFrame, corner: 26)
+        Task {
+            await Task.yield()
+            withAnimation(.spring(duration: 0.7, bounce: 0.15)) {
+                flying?.frame = target
+                flying?.corner = 12
             }
-            .padding(.leading, 16)
-            .padding(.trailing, 8)
-            .padding(.vertical, 8)
-            .glassEffect(.regular, in: .capsule)
-            .padding(.top, 8)
-            .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
-            .accessibilityElement(children: .combine)
+            try? await Task.sleep(for: .milliseconds(700))
+            if flying?.id == doodle.id { flying = nil }
+            showCheck(doodle.id)
+        }
+    }
+
+    private func showCheck(_ id: UUID) {
+        withAnimation(.spring(duration: 0.3)) { checkedID = id }
+        Task {
+            try? await Task.sleep(for: .seconds(1.6))
+            if checkedID == id {
+                withAnimation(.easeOut(duration: 0.3)) { checkedID = nil }
+            }
         }
     }
 
     private func post() {
-        guard let doodle = model.post(canvasSize: paperSize, group: group) else { return }
-        history.add(doodle)
-        lastPosted = doodle
-        postCount += 1
-        withAnimation { showingPostedNotice = true }
-        UIAccessibility.post(notification: .announcement, argument: "投函しました")
-        let count = postCount
-        Task {
-            try? await Task.sleep(for: .seconds(4))
-            if count == postCount {
-                withAnimation { showingPostedNotice = false }
-            }
+        let group = group
+        let cloudGroup = app.currentCloudGroup
+        let name = group.kind == .solo || app.displayName.isEmpty ? "自分" : app.displayName
+        guard let doodle = model.post(canvasSize: paperSize, group: group, from: name, fromID: cloudGroup == nil ? nil : app.me, deliver: { doodle in
+            try history.add(doodle)
+        }) else { return }
+        app.refreshWidget()
+        history.refreshLatest()
+        if cloudGroup != nil {
+            // 待たずにすぐ iCloud に送る（要件 R-5）。
+            Task { await CloudSync.shared.send(doodle) }
         }
+        postCount += 1
+        fly(doodle)
+        UIAccessibility.post(notification: .announcement, argument: "送りました")
+    }
+
+    /// 取り消し（要件 F-8）。ふたりの一枚なら、相手の綴りとウィジェットからも消える。
+    private func remove(_ doodle: StoredDoodle) {
+        guard history.remove(doodle) else { return }
+        if app.cloudGroup(id: doodle.meta.groupID) != nil {
+            Task { await CloudSync.shared.delete(doodle) }
+        }
+        app.refreshWidget()
+        history.refreshLatest()
     }
 
     /// 縦横の比 aspect の長方形を、available の中に一番大きく収める。
@@ -248,4 +366,5 @@ struct PaperCanvas: UIViewRepresentable {
 
 #Preview {
     CanvasScreen()
+        .environment(AppModel())
 }

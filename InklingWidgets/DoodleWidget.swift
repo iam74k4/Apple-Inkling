@@ -5,14 +5,14 @@ import WidgetKit
 /// 相手の一枚を出すウィジェット（要件 D-3・D-4・F-3）。
 /// App Group の最新の一枚を読み、置かれた大きさと表示に合わせて、要る1枚だけをその場で絵にする（要件 T-10・T-11）。
 struct DoodleWidget: Widget {
-    static let kind = "InklingDoodle"
+    static let kind = WidgetPlacement.doodleWidgetKind
 
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: Self.kind, provider: DoodleProvider()) { entry in
             DoodleWidgetView(entry: entry)
         }
-        .configurationDisplayName("相手の一枚")
-        .description("届いた最新の一枚を出します。")
+        .configurationDisplayName("届いた絵")
+        .description("届いた最新の絵を表示します。")
         .supportedFamilies([.systemSmall, .systemMedium, .systemLarge, .accessoryRectangular])
         .contentMarginsDisabled()
         .pushHandler(DoodlePushHandler.self)
@@ -62,17 +62,13 @@ struct DoodleProvider: TimelineProvider {
         return DoodleEntry(date: date, doodle: stored, target: target, hideWhenLocked: SharedStore.settings().hideWhenLocked)
     }
 
-    /// 置かれた大きさの「絵が入る枠」の寸法を書いておく。紙の形をそれに合わせる（要件 D-2・T-30）。
+    /// 置かれた大きさの「絵が入る枠」の寸法を書いておく。紙の形と、相手の見え方の見本をそれに合わせる（要件 D-2・T-30）。
     private func recordSize(in context: Context) {
-        let shape: PaperShape? = switch context.family {
-        case .systemSmall: .small
-        case .systemMedium: .medium
-        case .systemLarge: .large
-        default: nil
-        }
-        if let shape {
-            SharedStore.recordWidgetSize(WidgetLayout.contentSize(for: context.displaySize, accessory: false), for: shape)
-        }
+        guard let placement = WidgetPlacement(family: context.family) else { return }
+        SharedStore.recordWidgetSize(
+            WidgetLayout.contentSize(for: context.displaySize, accessory: placement.isLockScreen),
+            for: placement
+        )
     }
 }
 
@@ -114,7 +110,7 @@ struct DoodleWidgetView: View {
                         .privacySensitive(entry.hideWhenLocked)
                     HStack {
                         Text("\(doodle.meta.from) ・ \(NoteTime.string(for: doodle.meta.sentAt, relativeTo: entry.date))")
-                            .font(.system(size: 10, weight: .medium))
+                            .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(Color(uiColor: Palette.note))
                             .lineLimit(1)
                         Spacer(minLength: 0)
@@ -146,17 +142,12 @@ struct DoodleWidgetView: View {
         )
     }
 
+    /// まだ絵が無いときは、記号だけを出す（文字は VoiceOver で読む）。
     private var emptyState: some View {
         VStack(spacing: 4) {
             Image(systemName: "scribble")
                 .font(family == .accessoryRectangular ? .body : .title2)
-            if family != .accessoryRectangular {
-                Text("まだ届いていません")
-                    .font(.caption.weight(.medium))
-                Text("アプリで最初の一枚を描いてみましょう")
-                    .font(.caption2)
-                    .multilineTextAlignment(.center)
-            }
+                .accessibilityLabel("まだ絵がありません")
         }
         .foregroundStyle(Color(uiColor: Palette.note))
         .padding(12)

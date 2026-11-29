@@ -1,6 +1,7 @@
 import Foundation
 import PencilKit
 import Testing
+import WidgetKit
 @testable import Inkling
 
 /// 描いた順の再生（要件 F-6・F-17・T-5）と、文字の枠・紙の形（要件 D-2・F-15）。
@@ -80,13 +81,60 @@ struct LayoutTests {
         let content = WidgetLayout.contentSize(for: CGSize(width: 364, height: 170), accessory: false)
         #expect(content == CGSize(width: 336, height: 128))
         #expect(abs(PaperShape.medium.aspectRatio - 336.0 / 128.0) < 0.001)
-        let measured: [PaperShape: WidgetSizeRecord] = [.medium: WidgetSizeRecord(width: 321, height: 122)]
+        let measured: [WidgetPlacement: WidgetSizeRecord] = [.medium: WidgetSizeRecord(width: 321, height: 122)]
         #expect(abs(PaperShape.medium.aspectRatio(measured: measured) - 321.0 / 122.0) < 0.001)
     }
 
-    @Test func 一番大きいウィジェットの形を選ぶ() {
-        let sizes: [PaperShape: WidgetSizeRecord] = [.small: .init(width: 1, height: 1), .medium: .init(width: 2, height: 1)]
-        #expect(PaperShape.largestMeasured(in: sizes) == .medium)
-        #expect(PaperShape.largestMeasured(in: [:]) == nil)
+    @Test func ホーム画面に置いた形を大きい順に選ぶ() {
+        #expect(PaperShape.preferred(for: [.small, .medium]) == .medium)
+        #expect(PaperShape.preferred(for: [.small, .large, .lockScreen]) == .large)
+        // ロック画面にも置いていても、ホーム画面の形を先にする。
+        #expect(PaperShape.preferred(for: [.small, .lockScreen]) == .small)
+        #expect(PaperShape.preferred(for: []) == nil)
+    }
+
+    @Test func ロック画面だけなら中の紙() {
+        #expect(PaperShape.preferred(for: [.lockScreen]) == .medium)
+        // ロック画面の長方形（目安 160×72）と中の紙の比は近い。
+        let lock = WidgetPlacement.lockScreen.nominalContentSize
+        let ratio = (lock.width / lock.height) / PaperShape.medium.aspectRatio
+        #expect(ratio > 0.8 && ratio < 1.2)
+    }
+
+    @Test func 置き場所と紙の形とウィジェットの大きさの対応() {
+        #expect(WidgetPlacement(family: .systemSmall) == .small)
+        #expect(WidgetPlacement(family: .systemMedium) == .medium)
+        #expect(WidgetPlacement(family: .systemLarge) == .large)
+        #expect(WidgetPlacement(family: .accessoryRectangular) == .lockScreen)
+        #expect(WidgetPlacement(family: .accessoryCircular) == nil)
+        for shape in PaperShape.allCases {
+            #expect(WidgetPlacement(shape).paperShape == shape)
+        }
+        #expect(WidgetPlacement.lockScreen.paperShape == nil)
+    }
+
+    @Test func 絵の枠から外寸に戻せる() {
+        for placement in WidgetPlacement.allCases {
+            let content = WidgetLayout.contentSize(for: placement.nominalSize, accessory: placement.isLockScreen)
+            #expect(placement.outerSize(forContent: content) == placement.nominalSize)
+        }
+    }
+}
+
+/// 紙の形の変更（要件 D-2）。確かめは出さず、「ひとつ戻す」で元の形に戻せる。
+@MainActor
+struct CanvasShapeUndoTests {
+    @Test func 描いた後の形の変更はひとつ戻すで戻る() {
+        let model = CanvasModel()
+        let start = model.shape
+        model.commitText(TextItem(text: "テスト", centerX: 50, centerY: 50, size: .medium, color: .sumi, createdAt: .now))
+        #expect(model.hasContent)
+        let other = PaperShape.allCases.first { $0 != start }!
+        model.requestShape(other)
+        #expect(model.shape == other)
+        model.undo()
+        #expect(model.shape == start)
+        // 文字はまだ残っている（形だけが戻る）。
+        #expect(model.texts.map(\.text).contains("テスト"))
     }
 }

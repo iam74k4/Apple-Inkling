@@ -29,20 +29,98 @@ enum PaperShape: String, Codable, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    /// 縦横の比。ウィジェットが測った実際の寸法があればそれを使い、なければ目安の比を使う（要件 D-2）。
-    func aspectRatio(measured sizes: [PaperShape: WidgetSizeRecord]) -> CGFloat {
-        sizes[self]?.aspectRatio ?? aspectRatio
+    /// 紙の形の切り替えに出す記号（ウィジェットの形の SF Symbols）。
+    var symbol: String {
+        switch self {
+        case .small: "widget.small"
+        case .medium: "widget.medium"
+        case .large: "widget.large"
+        }
     }
 
-    /// 置かれているウィジェットのうち、一番大きい形（要件 D-2）。
-    static func largestMeasured(in sizes: [PaperShape: WidgetSizeRecord]) -> PaperShape? {
-        [.large, .medium, .small].first { sizes[$0] != nil }
+    /// 縦横の比。ウィジェットが測った実際の寸法があればそれを使い、なければ目安の比を使う（要件 D-2）。
+    func aspectRatio(measured sizes: [WidgetPlacement: WidgetSizeRecord]) -> CGFloat {
+        sizes[WidgetPlacement(self)]?.aspectRatio ?? aspectRatio
+    }
+
+    /// 宛先の人が置いているウィジェットから、紙の形を選ぶ（要件 D-2）。
+    /// ホーム画面に置いた形を先に（大 → 中 → 小。大きいほど目に入るため）。
+    /// ロック画面にだけ置いている人には「中」（ロック画面の長方形と縦横の比がほぼ同じ）。何も置いていなければ nil。
+    static func preferred(for placements: some Sequence<WidgetPlacement>) -> PaperShape? {
+        let placed = Set(placements)
+        if let home = [PaperShape.large, .medium, .small].first(where: { placed.contains(WidgetPlacement($0)) }) {
+            return home
+        }
+        return placed.contains(.lockScreen) ? .medium : nil
     }
 
     /// 知らない値（新しい版で足した形など）は、小として読む。一枚がまるごと読めなくなるのを防ぐ。
     init(from decoder: Decoder) throws {
         let raw = try decoder.singleValueContainer().decode(String.self)
         self = PaperShape(rawValue: raw) ?? .small
+    }
+}
+
+/// ウィジェットの置き場所（要件 D-2・T-30）。ホーム画面の小・中・大と、ロック画面の長方形。
+/// 紙の形（PaperShape）はホーム画面の3つだけ。ロック画面には、どの形の一枚も縮めて収める。
+enum WidgetPlacement: String, Codable, CaseIterable, Identifiable, Sendable {
+    case small
+    case medium
+    case large
+    case lockScreen
+
+    var id: String { rawValue }
+
+    init(_ shape: PaperShape) {
+        switch shape {
+        case .small: self = .small
+        case .medium: self = .medium
+        case .large: self = .large
+        }
+    }
+
+    /// ホーム画面の置き場所なら、その紙の形。
+    var paperShape: PaperShape? {
+        switch self {
+        case .small: .small
+        case .medium: .medium
+        case .large: .large
+        case .lockScreen: nil
+        }
+    }
+
+    var isLockScreen: Bool { self == .lockScreen }
+
+    /// 外寸の目安（6.3 インチの iPhone。ロック画面の長方形は機種で少し違う）。測る前の見本に使う。
+    var nominalSize: CGSize {
+        switch self {
+        case .small: CGSize(width: 170, height: 170)
+        case .medium: CGSize(width: 364, height: 170)
+        case .large: CGSize(width: 364, height: 382)
+        case .lockScreen: CGSize(width: 160, height: 72)
+        }
+    }
+
+    /// 絵が入る枠の目安。
+    var nominalContentSize: CGSize {
+        WidgetLayout.contentSize(for: nominalSize, accessory: isLockScreen)
+    }
+
+    /// 絵が入る枠の寸法から、ウィジェットの外寸に戻す（見本の形を本物に合わせる）。
+    func outerSize(forContent content: CGSize) -> CGSize {
+        if isLockScreen {
+            return CGSize(width: content.width + WidgetLayout.accessoryInset * 2, height: content.height + WidgetLayout.accessoryInset * 2)
+        }
+        return CGSize(width: content.width + WidgetLayout.inset * 2, height: content.height + WidgetLayout.inset * 2 + WidgetLayout.footer)
+    }
+
+    var label: String {
+        switch self {
+        case .small: "ホーム画面の小"
+        case .medium: "ホーム画面の中"
+        case .large: "ホーム画面の大"
+        case .lockScreen: "ロック画面"
+        }
     }
 }
 

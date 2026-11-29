@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// 下に浮く道具の帯。上の段に色、下の段に道具（太さ・消しゴム・文字）と投函。
+/// 下に浮く道具の帯。上の段に色、下の段に道具（太さ・消しゴム・文字）と送るボタン。
+/// 文字は出さず、記号で見せる（名前は VoiceOver と長押しの拡大表示で読める）。
 /// ガラスは操作の層にだけ使い、紙（中身）には使わない。
 /// どのボタンも押せる大きさは 44pt 四方。帯は大きな文字でも崩れない大きさで止め、
 /// それより大きな文字の設定では、長押しで大きく見せる（Large Content Viewer）。
@@ -31,20 +32,37 @@ struct InkToolbar: View {
                     .padding(.horizontal, 8)
                     .glassEffect(.regular.interactive(), in: .capsule)
 
-                    Button(action: onPost) {
-                        Label("投函", systemImage: "paperplane.fill")
-                            .font(.headline)
-                            .frame(minWidth: 96, minHeight: 30)
-                    }
-                    .buttonStyle(.glassProminent)
-                    .tint(Color("AccentColor"))
-                    .controlSize(.large)
-                    .disabled(!model.hasContent)
-                    .accessibilityShowsLargeContentViewer()
+                    sendButton
                 }
             }
         }
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+    }
+
+    /// 送る。描く前は色を付けずガラスだけ（重く見えないように）、描いたら藍の地にする。
+    /// 藍の地の上の記号は OnAccent（明るい表示は白、暗い表示は墨。暗い表示の薄い藍に白では見えにくいため）。
+    @ViewBuilder
+    private var sendButton: some View {
+        let button = Button(action: onPost) {
+            Image(systemName: "paperplane.fill")
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundStyle(model.hasContent ? Color("OnAccent") : Color(uiColor: .tertiaryLabel))
+                .frame(width: 36, height: 36)
+        }
+        .buttonBorderShape(.circle)
+        .controlSize(.large)
+        .disabled(!model.hasContent)
+        .accessibilityLabel("送る")
+        .accessibilityShowsLargeContentViewer {
+            Label("送る", systemImage: "paperplane.fill")
+        }
+        if model.hasContent {
+            button
+                .buttonStyle(.glassProminent)
+                .tint(Color("AccentColor"))
+        } else {
+            button.buttonStyle(.glass)
+        }
     }
 
     private func colorButton(_ ink: InkColor) -> some View {
@@ -70,19 +88,13 @@ struct InkToolbar: View {
         }
     }
 
-    /// 太さは押すたびに 細 → 中 → 太 と変わる。いまの段は、丸の大きさと下の小さな字で見せる。
+    /// 太さは押すたびに 細 → 中 → 太 と変わる。いまの段は、丸の大きさで見せる。
     private var widthButton: some View {
         Button(action: model.cycleWidth) {
-            VStack(spacing: 1) {
-                Circle()
-                    .fill(Color(uiColor: .label))
-                    .frame(width: model.width.points + 3, height: model.width.points + 3)
-                    .frame(height: 16)
-                Text(model.width.label)
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(Color(uiColor: .secondaryLabel))
-            }
-            .frame(width: Self.target, height: Self.target)
+            Circle()
+                .fill(Color(uiColor: .label))
+                .frame(width: model.width.points + 3, height: model.width.points + 3)
+                .frame(width: Self.target, height: Self.target)
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
