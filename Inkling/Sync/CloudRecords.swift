@@ -53,7 +53,8 @@ enum CloudRecords {
         record[DoodleField.drawing] = doodle.drawing.dataRepresentation()
     }
 
-    static func doodle(from record: CKRecord, groupID: UUID) -> StoredDoodle? {
+    /// me は自分の iCloud のユーザーの記録の名前。送り主の欄が無い記録を、作った人で見分けるのに使う。
+    static func doodle(from record: CKRecord, groupID: UUID, me: String? = nil) -> StoredDoodle? {
         guard record.recordType == doodleType,
               let id = doodleID(of: record.recordID),
               let data = record[DoodleField.drawing] as? Data,
@@ -65,10 +66,13 @@ enum CloudRecords {
             .compactMap(\.value) ?? []
         let width = record[DoodleField.canvasWidth] as? Double ?? 0
         let height = record[DoodleField.canvasHeight] as? Double ?? 0
+        // 送り主の欄が無ければ、記録を作った人にする。自分が作った記録の作った人は
+        // CKCurrentUserDefaultName（"__defaultOwner__"）で返るので、自分の名前に置き換える（自分の絵を相手の絵と取り違えないように）。
+        let creator = record.creatorUserRecordID?.recordName
         let meta = DoodleMeta(
             id: id,
             from: record[DoodleField.fromName] as? String ?? "相手",
-            fromID: record[DoodleField.fromID] as? String ?? record.creatorUserRecordID?.recordName,
+            fromID: record[DoodleField.fromID] as? String ?? (creator == CKCurrentUserDefaultName ? me : creator),
             // 並びは、端末の時計ではなく CloudKit が付けた作成日時で決める（要件 T-25）。保存前なら端末の時刻。
             sentAt: record.creationDate ?? record[DoodleField.sentAt] as? Date ?? .now,
             shape: shape,

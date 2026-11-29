@@ -45,8 +45,10 @@ struct CloudGroup: Codable, Identifiable, Hashable, Sendable {
     var zoneID: CKRecordZone.ID { CKRecordZone.ID(zoneName: zoneName, ownerName: ownerName) }
 
     /// 相手（自分でないメンバー）。カップルでは1人。
+    /// 自分が誰かまだ分からないときは nil（自分の Device を相手と取り違えないように）。
     func partner(me: String?) -> Member? {
-        members.first { $0.id != me }
+        guard let me else { return nil }
+        return members.first { $0.id != me }
     }
 
     /// 描く画面の宛先に出す形（要件 G-5）。カップルは相手の名前で呼ぶ。

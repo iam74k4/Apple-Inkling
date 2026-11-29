@@ -97,10 +97,11 @@ struct CanvasScreen: View {
             } message: {
                 Text(history.lastError ?? "")
             }
-            // 相手が解除した・参加できなかった、などの知らせ（招待の画面を開いていないときだけ）。
+            // 相手が解除した・参加できなかった、などの知らせ（シートを開いていないときだけ。
+            // シートの下からは出せず、設定の中のふたりの画面が同じ知らせを出すため）。
             .alert(
                 "お知らせ",
-                isPresented: Binding(get: { app.notice != nil && !showingPairing }, set: { if !$0 { app.clearNotice() } })
+                isPresented: Binding(get: { app.notice != nil && !showingPairing && !showingSettings }, set: { if !$0 { app.clearNotice() } })
             ) {
                 Button("OK") { app.clearNotice() }
             } message: {

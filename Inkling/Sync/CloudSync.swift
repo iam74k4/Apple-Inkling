@@ -81,6 +81,8 @@ actor CloudSync: CKSyncEngineDelegate {
     private var savedProfiles: [String: CloudProfile] = [:]
     private var notice: String?
     private var lastError: String?
+    /// 自分で解除している途中のゾーンの名前。その間に消えたことが分かっても「相手が解除しました」は出さない。
+    private var leaving: Set<String> = []
 
     private static let meKey = "cloudUserRecordName"
     private static let deviceKey = "cloudDeviceID"
@@ -202,9 +204,21 @@ actor CloudSync: CKSyncEngineDelegate {
         guard let container, status == .available, me != nil else { throw CloudSyncError.notAvailable }
         guard !profile.name.isEmpty else { throw CloudSyncError.noName }
         if groups.values.contains(where: { $0.kind == .couple && $0.isPaired }) { throw CloudSyncError.alreadyPaired }
-        // まだ相手が来ていないグループがあれば、それを使う（リンクを作り直さない）。
-        if let waiting = groups.values.first(where: { $0.kind == .couple && $0.isOwner && !$0.isPaired }), waiting.shareURL != nil {
-            return waiting
+        // まだ相手が来ていないグループがあれば、それを使う（リンクを作り直さない。カップルのゾーンが2つにならないように）。
+        // リンクをまだ持っていなければ（別の端末で作った、など）、共有の記録を取り直す。取れなければ、そのゾーンは閉じて作り直す。
+        if let waiting = groups.values.first(where: { $0.kind == .couple && $0.isOwner && !$0.isPaired }) {
+            if waiting.shareURL != nil { return waiting }
+            let shareID = CKRecord.ID(recordName: CKRecordNameZoneWideShare, zoneID: waiting.zoneID)
+            if let share = try? await container.privateCloudDatabase.record(for: shareID) as? CKShare,
+               let url = Self.inviteURL(in: share),
+               var current = groups[waiting.zoneName] {
+                current.shareURL = url
+                groups[current.zoneName] = current
+                saveGroups()
+                notify()
+                return current
+            }
+            try? await leave(waiting.id)
         }
         var group = CloudGroup(id: UUID(), kind: .couple, ownerName: CKCurrentUserDefaultName, createdAt: .now)
         let database = container.privateCloudDatabase
@@ -268,7 +282,7 @@ actor CloudSync: CKSyncEngineDelegate {
         guard metadata.containerIdentifier == container.containerIdentifier else { throw CloudSyncError.otherApp }
         guard !profile.name.isEmpty else { throw CloudSyncError.noName }
         let zoneID = metadata.share.recordID.zoneID
-        guard var group = groups[zoneID.zoneName] ?? CloudGroup(zoneID: zoneID) else { throw CloudSyncError.unknownLink }
+        guard let group = groups[zoneID.zoneName] ?? CloudGroup(zoneID: zoneID) else { throw CloudSyncError.unknownLink }
         if metadata.participantRole == .owner { throw CloudSyncError.ownLink }
         if groups.values.contains(where: { $0.kind == group.kind && $0.isPaired && $0.zoneName != zoneID.zoneName }) {
             throw CloudSyncError.alreadyPaired
@@ -282,9 +296,11 @@ actor CloudSync: CKSyncEngineDelegate {
         for waiting in groups.values where waiting.kind == group.kind && waiting.isOwner && !waiting.isPaired {
             try? await leave(waiting.id)
         }
-        group.pairedAt = group.pairedAt ?? .now
-        groups[group.zoneName] = group
-        enqueueDevice(for: group)
+        // 待っている間に、取りに行った結果（相手の Device など）が入っていることがあるので、いまの形を読み直してから書く。
+        var current = groups[group.zoneName] ?? group
+        current.pairedAt = current.pairedAt ?? .now
+        groups[current.zoneName] = current
+        enqueueDevice(for: current)
         saveGroups()
         notify()
         if let sharedEngine {
@@ -297,6 +313,8 @@ actor CloudSync: CKSyncEngineDelegate {
     /// 作った人はゾーンごと消す。参加した人は、ゾーンの一枚を消してから共有を抜ける（作った人のアプリが、相手が抜けたのを見てゾーンを消す）。
     func leave(_ groupID: UUID) async throws {
         guard let container, let group = group(id: groupID) else { return }
+        leaving.insert(group.zoneName)
+        defer { leaving.remove(group.zoneName) }
         do {
             if group.isOwner {
                 let result = try await container.privateCloudDatabase.modifyRecordZones(saving: [], deleting: [group.zoneID])
@@ -396,12 +414,13 @@ actor CloudSync: CKSyncEngineDelegate {
 
     // MARK: 受け取った変更
 
+    /// グループは、取りに行ったゾーン（fetchedDatabaseChanges）と参加（accept）でだけ作る。
+    /// 知らないゾーンの記録は捨てる（消したばかりのグループが、同じ取り込みの残りの記録で作り直されないように）。
     private func apply(_ record: CKRecord) {
-        let zoneID = record.recordID.zoneID
-        guard var group = groups[zoneID.zoneName] ?? CloudGroup(zoneID: zoneID) else { return }
+        guard var group = groups[record.recordID.zoneID.zoneName] else { return }
         switch record.recordType {
         case CloudRecords.doodleType:
-            if let doodle = CloudRecords.doodle(from: record, groupID: group.id) {
+            if let doodle = CloudRecords.doodle(from: record, groupID: group.id, me: me) {
                 try? history?.add(doodle)
             }
         case CloudRecords.deviceType:
@@ -453,7 +472,7 @@ actor CloudSync: CKSyncEngineDelegate {
                     savedProfiles[zoneName] = CloudProfile(name: member.name, widgetSizes: member.widgetSizes)
                 }
             } else if record.recordType == CloudRecords.doodleType, let group = groups[zoneName],
-                      let doodle = CloudRecords.doodle(from: record, groupID: group.id) {
+                      let doodle = CloudRecords.doodle(from: record, groupID: group.id, me: me) {
                 // サーバーが付けた作成日時に置き換える（要件 T-25）。
                 try? history?.add(doodle)
             }
@@ -524,7 +543,12 @@ actor CloudSync: CKSyncEngineDelegate {
             CloudRecords.fill(record, with: CloudRecords.DeviceInfo(memberID: me, name: profile.name, widgetSizes: profile.widgetSizes, updatedAt: .now))
             return record
         }
-        if let id = CloudRecords.doodleID(of: recordID), let doodle = history?.load(id), doodle.meta.groupID == group.id {
+        if let id = CloudRecords.doodleID(of: recordID), var doodle = history?.load(id), doodle.meta.groupID == group.id {
+            // 送った時に自分が誰かまだ分からなかった絵は、ここで送り主を入れる（相手の端末で、送り主が分かるように）。
+            if doodle.meta.fromID == nil, let me {
+                doodle.meta.fromID = me
+                try? history?.add(doodle)
+            }
             let record = CKRecord(recordType: CloudRecords.doodleType, recordID: recordID)
             CloudRecords.fill(record, with: doodle)
             return record
@@ -575,7 +599,7 @@ actor CloudSync: CKSyncEngineDelegate {
             }
             if !stale.isEmpty { engine.state.remove(pendingRecordZoneChanges: stale) }
         }
-        if group.isPaired, let newNotice { notice = newNotice }
+        if group.isPaired, let newNotice, !leaving.contains(zoneName) { notice = newNotice }
         saveGroups()
         saveSystemFields()
         changed()
