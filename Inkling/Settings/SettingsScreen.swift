@@ -1,31 +1,50 @@
 import SwiftUI
 import WidgetKit
 
-/// 設定。ロック中は隠す（要件 D-6）と、ウィジェットがすぐ変わらないときの説明（要件 F-14）。
+/// 設定。あなたの名前とふたりで使う（要件 G-1）、ロック中は隠す（要件 D-6）、ウィジェットの遅れの一言（要件 F-14）。
 struct SettingsScreen: View {
+    @Environment(AppModel.self) private var app
     @State private var hideWhenLocked = SharedStore.settings().hideWhenLocked
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
+        @Bindable var app = app
         NavigationStack {
             Form {
                 Section {
-                    Toggle("ロック中は隠す", isOn: $hideWhenLocked)
-                        .onChange(of: hideWhenLocked) { _, newValue in
-                            var settings = SharedStore.settings()
-                            settings.hideWhenLocked = newValue
-                            SharedStore.saveSettings(settings)
-                            WidgetCenter.shared.reloadAllTimelines()
+                    // 名前の欄だと分かるように、人の記号を付ける（ふたりで使う画面とそろえる）。
+                    Label {
+                        TextField("あなたの名前", text: $app.displayName)
+                            .textContentType(.nickname)
+                    } icon: {
+                        Image(systemName: "person.fill")
+                            .foregroundStyle(Color(uiColor: Palette.note))
+                    }
+                    .accessibilityLabel("あなたの名前")
+                    NavigationLink {
+                        PairingScreen.Content()
+                    } label: {
+                        LabeledContent {
+                            Text(pairingSummary)
+                        } label: {
+                            Label("ふたりで使う", systemImage: "person.2")
                         }
-                } header: {
-                    Text("ウィジェット")
-                } footer: {
-                    Text("オンにすると、ロック画面と StandBy のウィジェットは、ロックを解除するまで絵を隠します。")
+                    }
                 }
 
-                Section("ウィジェットがすぐ変わらないとき") {
-                    Text("一枚はすぐに届きます。ただ、ウィジェットを描き直す回数は iOS が決めているので、ウィジェットだけ少し遅れることがあります。アプリを開くと、すぐ描き直されます。")
-                        .font(.callout)
+                Section {
+                    Toggle(isOn: $hideWhenLocked) {
+                        Label("ロック中は隠す", systemImage: "lock")
+                    }
+                    .onChange(of: hideWhenLocked) { _, newValue in
+                        var settings = SharedStore.settings()
+                        settings.hideWhenLocked = newValue
+                        SharedStore.saveSettings(settings)
+                        WidgetCenter.shared.reloadAllTimelines()
+                    }
+                } footer: {
+                    // ウィジェットの遅れは、ここに一言だけ書く（要件 R-3・F-14）。
+                    Text("ウィジェットは少し遅れて変わることがあります。")
                 }
 
                 #if DEBUG
@@ -36,6 +55,7 @@ struct SettingsScreen: View {
                 }
                 #endif
             }
+            .onDisappear { app.pushProfile() }
             .navigationTitle("設定")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -44,5 +64,13 @@ struct SettingsScreen: View {
                 }
             }
         }
+    }
+}
+
+private extension SettingsScreen {
+    var pairingSummary: String {
+        guard let couple = app.couple else { return "" }
+        if couple.isPaired { return couple.partner(me: app.me)?.name ?? "" }
+        return "待っています"
     }
 }

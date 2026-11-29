@@ -1,0 +1,704 @@
+import CloudKit
+import Foundation
+import OSLog
+
+extension Notification.Name {
+    /// iCloud から一枚・グループ・状態が変わったとき。画面はこれを受けて読み直す。
+    static let cloudDidChange = Notification.Name("InklingCloudDidChange")
+}
+
+/// iCloud の状態（画面に出すため）。
+enum CloudStatus: Sendable, Equatable {
+    case checking
+    case available
+    case noAccount
+    case restricted
+    case unavailable
+}
+
+/// 画面に渡す写し。
+struct CloudSnapshot: Sendable {
+    var status: CloudStatus = .checking
+    var me: String?
+    var groups: [CloudGroup] = []
+    /// 一度だけ出す知らせ（相手が解除した、など）。
+    var notice: String?
+    var lastError: String?
+}
+
+/// 名前と、置いているウィジェットの寸法。相手に Device の記録で渡す（要件 T-3・D-2）。
+struct CloudProfile: Codable, Sendable, Equatable {
+    var name: String
+    var widgetSizes: [String: WidgetSizeRecord]
+}
+
+enum CloudSyncError: LocalizedError {
+    case notAvailable
+    case otherApp
+    case unknownLink
+    case alreadyPaired
+    case groupFull
+    case ownLink
+    case noName
+
+    var errorDescription: String? {
+        switch self {
+        case .notAvailable: "iCloud にサインインしてください。"
+        case .otherApp: "Inkling のリンクではありません。"
+        case .unknownLink: "このリンクは使えません。新しいリンクを作ってもらってください。"
+        case .alreadyPaired: "もう相手とつながっています。新しく始めるには、先に解除してください。"
+        case .groupFull: "このリンクは、もう使われています。"
+        case .ownLink: "自分で作ったリンクです。相手に送ってください。"
+        case .noName: "先に名前を入れてください。"
+        }
+    }
+}
+
+/// iCloud の共有ゾーンとの同期（要件 T-2）。
+/// 自分が作ったゾーンは自分のデータベース、招かれたゾーンは共有のデータベースにあり、CKSyncEngine を1つずつ置く。
+/// 一枚の中身はこの端末の綴り（HistoryStore）に写し、ウィジェットの一枚（WidgetFeed）を選び直す。
+actor CloudSync: CKSyncEngineDelegate {
+    static let shared = CloudSync()
+
+    private let container: CKContainer?
+    private let history: HistoryStore?
+    private let groupStore: GroupStore?
+    private let directory: URL?
+    private let deviceID: UUID
+    private let log = Logger(subsystem: "com.iam74k4.Inkling", category: "CloudSync")
+
+    private var privateEngine: CKSyncEngine?
+    private var sharedEngine: CKSyncEngine?
+    private var started = false
+    private var status: CloudStatus = .checking
+    private var me: String?
+    /// ゾーンの名前 → グループ。
+    private var groups: [String: CloudGroup] = [:]
+    /// 「ゾーンの名前/記録の名前」→ サーバーの版の印。書き換える記録（Device）だけ持つ。
+    private var systemFields: [String: Data] = [:]
+    private var profile: CloudProfile
+    /// ゾーンの名前 → そのゾーンの Device に最後に書いた名前と寸法。変わったときだけ書き直す。
+    private var savedProfiles: [String: CloudProfile] = [:]
+    private var notice: String?
+    private var lastError: String?
+
+    private static let meKey = "cloudUserRecordName"
+    private static let deviceKey = "cloudDeviceID"
+    private static let profileKey = "cloudProfile"
+
+    init() {
+        if let identifier = Bundle.main.object(forInfoDictionaryKey: "InklingCloudContainer") as? String,
+           identifier.hasPrefix("iCloud.") {
+            container = CKContainer(identifier: identifier)
+        } else {
+            container = nil
+        }
+        history = .standard
+        groupStore = .standard
+        directory = CloudFiles.directory
+        let defaults = UserDefaults.standard
+        if let stored = defaults.string(forKey: Self.deviceKey).flatMap(UUID.init(uuidString:)) {
+            deviceID = stored
+        } else {
+            deviceID = UUID()
+            defaults.set(deviceID.uuidString, forKey: Self.deviceKey)
+        }
+        me = defaults.string(forKey: Self.meKey)
+        profile = defaults.data(forKey: Self.profileKey).flatMap { try? JSONDecoder().decode(CloudProfile.self, from: $0) }
+            ?? CloudProfile(name: "", widgetSizes: [:])
+        for group in GroupStore.standard?.load() ?? [] {
+            groups[group.zoneName] = group
+        }
+        if let directory {
+            systemFields = Self.read([String: Data].self, from: directory.appending(path: "system-fields.json")) ?? [:]
+            savedProfiles = Self.read([String: CloudProfile].self, from: directory.appending(path: "saved-profiles.json")) ?? [:]
+        }
+    }
+
+    // MARK: 始める・取りに行く
+
+    /// アプリを開いたときに1回だけ呼ぶ。
+    func start() async {
+        guard !started, let container else {
+            if container == nil { status = .unavailable }
+            return
+        }
+        started = true
+        privateEngine = CKSyncEngine(CKSyncEngine.Configuration(
+            database: container.privateCloudDatabase,
+            stateSerialization: loadState(.private),
+            delegate: self
+        ))
+        sharedEngine = CKSyncEngine(CKSyncEngine.Configuration(
+            database: container.sharedCloudDatabase,
+            stateSerialization: loadState(.shared),
+            delegate: self
+        ))
+        await refreshAccount()
+    }
+
+    /// アプリが前に出たとき・知らせが届いたときに、待たずに取りに行く（要件 R-1・R-5）。
+    func refresh() async {
+        guard started else { return }
+        await refreshAccount()
+        guard status == .available else { return }
+        for engine in [privateEngine, sharedEngine].compactMap({ $0 }) {
+            do {
+                try await engine.fetchChanges()
+            } catch {
+                log.error("取りに行けませんでした: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+    }
+
+    func snapshot() -> CloudSnapshot {
+        CloudSnapshot(
+            status: status,
+            me: me,
+            groups: groups.values.sorted { $0.createdAt < $1.createdAt },
+            notice: notice,
+            lastError: lastError
+        )
+    }
+
+    func clearNotice() {
+        notice = nil
+        lastError = nil
+    }
+
+    /// 名前とウィジェットの寸法を受け取り、変わっていれば各グループの Device に書く。
+    func updateProfile(_ newProfile: CloudProfile) {
+        guard newProfile != profile else { return }
+        profile = newProfile
+        if let data = try? JSONEncoder().encode(newProfile) {
+            UserDefaults.standard.set(data, forKey: Self.profileKey)
+        }
+        enqueueDevices()
+    }
+
+    // MARK: 一枚
+
+    /// 投函（要件 R-5）。一枚の ID は投函の前に決まっていて、そのまま記録の名前にする。待たずにすぐ送る。
+    func send(_ doodle: StoredDoodle) async {
+        guard let group = group(id: doodle.meta.groupID), let engine = engine(for: group) else { return }
+        engine.state.add(pendingRecordZoneChanges: [.saveRecord(CloudRecords.doodleRecordID(doodle.id, in: group.zoneID))])
+        await sendNow(engine)
+    }
+
+    /// 取り消し（要件 F-8）。相手の綴りとウィジェットからも消える。
+    func delete(_ doodle: StoredDoodle) async {
+        guard let group = group(id: doodle.meta.groupID), let engine = engine(for: group) else { return }
+        let recordID = CloudRecords.doodleRecordID(doodle.id, in: group.zoneID)
+        engine.state.remove(pendingRecordZoneChanges: [.saveRecord(recordID)])
+        engine.state.add(pendingRecordZoneChanges: [.deleteRecord(recordID)])
+        await sendNow(engine)
+    }
+
+    // MARK: ふたりで始める（招待・参加・解除）
+
+    /// カップルのグループを作り、招待のリンクを返す。
+    /// リンクは一度だけ使えるもの（iOS 18 の one-time URL）。転送されても、最初に参加した1人のほかは入れない（要件 G-7 の考え）。
+    func createCouple() async throws -> CloudGroup {
+        guard let container, status == .available, me != nil else { throw CloudSyncError.notAvailable }
+        guard !profile.name.isEmpty else { throw CloudSyncError.noName }
+        if groups.values.contains(where: { $0.kind == .couple && $0.isPaired }) { throw CloudSyncError.alreadyPaired }
+        // まだ相手が来ていないグループがあれば、それを使う（リンクを作り直さない）。
+        if let waiting = groups.values.first(where: { $0.kind == .couple && $0.isOwner && !$0.isPaired }), waiting.shareURL != nil {
+            return waiting
+        }
+        var group = CloudGroup(id: UUID(), kind: .couple, ownerName: CKCurrentUserDefaultName, createdAt: .now)
+        let database = container.privateCloudDatabase
+        do {
+            let zone = CKRecordZone(zoneID: group.zoneID)
+            let zoneResult = try await database.modifyRecordZones(saving: [zone], deleting: [])
+            if case .failure(let error)? = zoneResult.saveResults[zone.zoneID] { throw error }
+
+            let share = CKShare(recordZoneID: group.zoneID)
+            share[CKShare.SystemFieldKey.title] = "Inkling"
+            share.publicPermission = .none
+            let invitee = CKShare.Participant.oneTimeURLParticipant()
+            invitee.permission = .readWrite
+            share.addParticipant(invitee)
+            let shareResult = try await database.modifyRecords(saving: [share], deleting: [])
+            guard case .success(let saved)? = shareResult.saveResults[share.recordID], let savedShare = saved as? CKShare else {
+                if case .failure(let error)? = shareResult.saveResults[share.recordID] { throw error }
+                throw CloudSyncError.unknownLink
+            }
+            group.shareURL = Self.inviteURL(in: savedShare)
+        } catch {
+            throw Self.friendly(error)
+        }
+        groups[group.zoneName] = group
+        enqueueDevice(for: group)
+        saveGroups()
+        notify()
+        if let engine = engine(for: group) { await sendNow(engine) }
+        return group
+    }
+
+    /// 貼り付けた招待のリンクで参加する（シミュレータや、リンクを開いても参加の画面が出ないときの道）。
+    func accept(url: URL) async throws {
+        try await ensureAvailable()
+        guard let container else { throw CloudSyncError.notAvailable }
+        let metadata: CKShare.Metadata
+        do {
+            metadata = try await container.shareMetadata(for: url)
+        } catch {
+            throw Self.friendly(error)
+        }
+        try await accept(metadata)
+    }
+
+    /// 招待を受け入れる（要件 T-27）。リンクを開いたとき（シーンのデリゲート）と、貼り付けたときの両方から呼ぶ。
+    func accept(_ metadata: CKShare.Metadata) async throws {
+        do {
+            try await acceptMetadata(metadata)
+            lastError = nil
+        } catch {
+            let friendly = Self.friendly(error)
+            lastError = friendly.localizedDescription
+            notify()
+            throw friendly
+        }
+    }
+
+    private func acceptMetadata(_ metadata: CKShare.Metadata) async throws {
+        try await ensureAvailable()
+        guard let container else { throw CloudSyncError.notAvailable }
+        guard metadata.containerIdentifier == container.containerIdentifier else { throw CloudSyncError.otherApp }
+        guard !profile.name.isEmpty else { throw CloudSyncError.noName }
+        let zoneID = metadata.share.recordID.zoneID
+        guard var group = groups[zoneID.zoneName] ?? CloudGroup(zoneID: zoneID) else { throw CloudSyncError.unknownLink }
+        if metadata.participantRole == .owner { throw CloudSyncError.ownLink }
+        if groups.values.contains(where: { $0.kind == group.kind && $0.isPaired && $0.zoneName != zoneID.zoneName }) {
+            throw CloudSyncError.alreadyPaired
+        }
+        if metadata.participantStatus != .accepted {
+            let others = metadata.share.participants.filter { $0.role != .owner && $0.acceptanceStatus == .accepted }
+            if others.count >= group.kind.maxMembers - 1 { throw CloudSyncError.groupFull }
+            _ = try await container.accept(metadata)
+        }
+        // 自分が作って相手を待っていたグループは、もう要らないので閉じる。
+        for waiting in groups.values where waiting.kind == group.kind && waiting.isOwner && !waiting.isPaired {
+            try? await leave(waiting.id)
+        }
+        group.pairedAt = group.pairedAt ?? .now
+        groups[group.zoneName] = group
+        enqueueDevice(for: group)
+        saveGroups()
+        notify()
+        if let sharedEngine {
+            try? await sharedEngine.fetchChanges()
+            await sendNow(sharedEngine)
+        }
+    }
+
+    /// 解除（要件 T-18）。ふたりの端末と iCloud から全部の一枚が消える。
+    /// 作った人はゾーンごと消す。参加した人は、ゾーンの一枚を消してから共有を抜ける（作った人のアプリが、相手が抜けたのを見てゾーンを消す）。
+    func leave(_ groupID: UUID) async throws {
+        guard let container, let group = group(id: groupID) else { return }
+        do {
+            if group.isOwner {
+                let result = try await container.privateCloudDatabase.modifyRecordZones(saving: [], deleting: [group.zoneID])
+                if case .failure(let error)? = result.deleteResults[group.zoneID], !Self.isGone(error) { throw error }
+            } else {
+                let database = container.sharedCloudDatabase
+                let doodleIDs = (history?.all() ?? [])
+                    .filter { $0.meta.groupID == group.id }
+                    .map { CloudRecords.doodleRecordID($0.id, in: group.zoneID) }
+                if !doodleIDs.isEmpty {
+                    _ = try? await database.modifyRecords(saving: [], deleting: doodleIDs, atomically: false)
+                }
+                let shareID = CKRecord.ID(recordName: CKRecordNameZoneWideShare, zoneID: group.zoneID)
+                do {
+                    _ = try await database.deleteRecord(withID: shareID)
+                } catch where Self.isGone(error) {}
+            }
+        } catch {
+            throw Self.friendly(error)
+        }
+        removeGroup(group.zoneName, notice: nil)
+    }
+
+    // MARK: CKSyncEngineDelegate
+
+    func handleEvent(_ event: CKSyncEngine.Event, syncEngine: CKSyncEngine) async {
+        let scope = syncEngine.database.databaseScope
+        switch event {
+        case .stateUpdate(let update):
+            saveState(update.stateSerialization, scope: scope)
+
+        case .accountChange(let change):
+            await handleAccountChange(change)
+
+        case .fetchedDatabaseChanges(let changes):
+            for modification in changes.modifications where groups[modification.zoneID.zoneName] == nil {
+                if let group = CloudGroup(zoneID: modification.zoneID) {
+                    groups[group.zoneName] = group
+                    enqueueDevice(for: group)
+                }
+            }
+            for deletion in changes.deletions {
+                removeGroup(deletion.zoneID.zoneName, notice: "相手が解除しました。")
+            }
+            saveGroups()
+            notify()
+
+        case .fetchedRecordZoneChanges(let changes):
+            for modification in changes.modifications {
+                apply(modification.record)
+            }
+            for deletion in changes.deletions where deletion.recordType == CloudRecords.doodleType {
+                if let id = CloudRecords.doodleID(of: deletion.recordID) { try? history?.remove(id) }
+            }
+            saveGroups()
+            saveSystemFields()
+            changed()
+
+        case .sentRecordZoneChanges(let sent):
+            handleSent(sent, engine: syncEngine)
+
+        case .sentDatabaseChanges(let sent):
+            for zoneID in sent.deletedZoneIDs {
+                removeGroup(zoneID.zoneName, notice: nil)
+            }
+            for failure in sent.failedZoneSaves {
+                log.error("ゾーンを作れませんでした: \(failure.error.localizedDescription, privacy: .public)")
+            }
+
+        default:
+            break
+        }
+    }
+
+    func nextRecordZoneChangeBatch(_ context: CKSyncEngine.SendChangesContext, syncEngine: CKSyncEngine) async -> CKSyncEngine.RecordZoneChangeBatch? {
+        let pending = syncEngine.state.pendingRecordZoneChanges.filter { context.options.scope.contains($0) }
+        guard !pending.isEmpty else { return nil }
+        var records: [CKRecord.ID: CKRecord] = [:]
+        var dropped: [CKSyncEngine.PendingRecordZoneChange] = []
+        for change in pending {
+            guard case .saveRecord(let recordID) = change else { continue }
+            if let record = makeRecord(for: recordID) {
+                records[recordID] = record
+            } else {
+                dropped.append(change)
+            }
+        }
+        if !dropped.isEmpty { syncEngine.state.remove(pendingRecordZoneChanges: dropped) }
+        let prepared = records
+        return await CKSyncEngine.RecordZoneChangeBatch(pendingChanges: pending.filter { change in
+            if case .saveRecord(let id) = change { return prepared[id] != nil }
+            return true
+        }) { recordID in
+            prepared[recordID]
+        }
+    }
+
+    // MARK: 受け取った変更
+
+    private func apply(_ record: CKRecord) {
+        let zoneID = record.recordID.zoneID
+        guard var group = groups[zoneID.zoneName] ?? CloudGroup(zoneID: zoneID) else { return }
+        switch record.recordType {
+        case CloudRecords.doodleType:
+            if let doodle = CloudRecords.doodle(from: record, groupID: group.id) {
+                try? history?.add(doodle)
+            }
+        case CloudRecords.deviceType:
+            systemFields[fieldKey(record.recordID)] = CloudRecords.systemFields(of: record)
+            if let member = CloudRecords.member(from: record) {
+                group.upsert(member)
+            }
+        case CKRecord.SystemType.share:
+            if let share = record as? CKShare {
+                if applyShare(share, to: &group) { return }
+            }
+        default:
+            break
+        }
+        groups[group.zoneName] = group
+    }
+
+    /// 共有の記録（作った人の側）。相手が参加したか、抜けたかを見る。
+    /// 抜けたなら true を返す（ゾーンを消し始めたので、グループはもう残さない）。
+    private func applyShare(_ share: CKShare, to group: inout CloudGroup) -> Bool {
+        let others = share.participants.filter { $0.role != .owner }
+        let accepted = others.filter { $0.acceptanceStatus == .accepted }
+        if !accepted.isEmpty {
+            if group.pairedAt == nil { group.pairedAt = .now }
+            group.shareURL = nil
+            return false
+        }
+        if group.isOwner, group.isPaired {
+            // 一度つながった相手が抜けた（要件 T-18）。ふたりとも全部消えるように、ゾーンごと消す。
+            groups[group.zoneName] = group
+            privateEngine?.state.add(pendingDatabaseChanges: [.deleteZone(group.zoneID)])
+            removeGroup(group.zoneName, notice: "相手が解除しました。")
+            return true
+        }
+        if group.isOwner, group.shareURL == nil {
+            group.shareURL = Self.inviteURL(in: share)
+        }
+        return false
+    }
+
+    private func handleSent(_ sent: CKSyncEngine.Event.SentRecordZoneChanges, engine: CKSyncEngine) {
+        for record in sent.savedRecords {
+            let zoneName = record.recordID.zoneID.zoneName
+            if record.recordType == CloudRecords.deviceType {
+                systemFields[fieldKey(record.recordID)] = CloudRecords.systemFields(of: record)
+                if let member = CloudRecords.member(from: record), var group = groups[zoneName] {
+                    group.upsert(member)
+                    groups[zoneName] = group
+                    savedProfiles[zoneName] = CloudProfile(name: member.name, widgetSizes: member.widgetSizes)
+                }
+            } else if record.recordType == CloudRecords.doodleType, let group = groups[zoneName],
+                      let doodle = CloudRecords.doodle(from: record, groupID: group.id) {
+                // サーバーが付けた作成日時に置き換える（要件 T-25）。
+                try? history?.add(doodle)
+            }
+        }
+        var retry: [CKSyncEngine.PendingRecordZoneChange] = []
+        for failure in sent.failedRecordSaves {
+            let recordID = failure.record.recordID
+            let zoneName = recordID.zoneID.zoneName
+            switch failure.error.code {
+            case .serverRecordChanged:
+                if let server = failure.error.serverRecord {
+                    if server.recordType == CloudRecords.deviceType {
+                        // 版の印を新しくして、こちらの名前と寸法で書き直す。
+                        systemFields[fieldKey(recordID)] = CloudRecords.systemFields(of: server)
+                        retry.append(.saveRecord(recordID))
+                    } else {
+                        apply(server)
+                    }
+                }
+            case .unknownItem:
+                systemFields[fieldKey(recordID)] = nil
+                if CloudRecords.isDevice(recordID) { retry.append(.saveRecord(recordID)) }
+            case .zoneNotFound, .userDeletedZone:
+                removeGroup(zoneName, notice: "相手が解除しました。")
+            case .quotaExceeded:
+                // 招いた人の iCloud がいっぱいだと、ふたりとも書けない（要件 T-21）。
+                lastError = "招待した人の iCloud の空きが足りないため、送れませんでした。"
+            case .networkFailure, .networkUnavailable, .zoneBusy, .serviceUnavailable, .requestRateLimited, .notAuthenticated, .accountTemporarilyUnavailable, .operationCancelled:
+                break // CKSyncEngine があとで送り直す
+            default:
+                log.error("送れませんでした: \(failure.error.localizedDescription, privacy: .public)")
+                lastError = "送れなかった絵があります。"
+            }
+        }
+        if !retry.isEmpty { engine.state.add(pendingRecordZoneChanges: retry) }
+        saveGroups()
+        saveSystemFields()
+        changed()
+    }
+
+    private func handleAccountChange(_ change: CKSyncEngine.Event.AccountChange) async {
+        switch change.changeType {
+        case .signIn:
+            me = nil
+            await refreshAccount()
+        case .signOut, .switchAccounts:
+            // 別の人の iCloud の一枚が残らないように、ふたりの一枚とグループを消す（ひとり使いの一枚は残す）。
+            for zoneName in Array(groups.keys) { removeGroup(zoneName, notice: nil) }
+            systemFields = [:]
+            savedProfiles = [:]
+            me = nil
+            UserDefaults.standard.removeObject(forKey: Self.meKey)
+            saveSystemFields()
+            await refreshAccount()
+        @unknown default:
+            break
+        }
+    }
+
+    // MARK: 送る記録を作る
+
+    private func makeRecord(for recordID: CKRecord.ID) -> CKRecord? {
+        guard let group = groups[recordID.zoneID.zoneName] else { return nil }
+        if CloudRecords.isDevice(recordID) {
+            guard let me else { return nil }
+            let record = systemFields[fieldKey(recordID)].flatMap(CloudRecords.record(fromSystemFields:))
+                ?? CKRecord(recordType: CloudRecords.deviceType, recordID: recordID)
+            CloudRecords.fill(record, with: CloudRecords.DeviceInfo(memberID: me, name: profile.name, widgetSizes: profile.widgetSizes, updatedAt: .now))
+            return record
+        }
+        if let id = CloudRecords.doodleID(of: recordID), let doodle = history?.load(id), doodle.meta.groupID == group.id {
+            let record = CKRecord(recordType: CloudRecords.doodleType, recordID: recordID)
+            CloudRecords.fill(record, with: doodle)
+            return record
+        }
+        return nil
+    }
+
+    private func enqueueDevices() {
+        for group in groups.values { enqueueDevice(for: group) }
+    }
+
+    private func enqueueDevice(for group: CloudGroup) {
+        guard me != nil, !profile.name.isEmpty, savedProfiles[group.zoneName] != profile, let engine = engine(for: group) else { return }
+        engine.state.add(pendingRecordZoneChanges: [.saveRecord(CloudRecords.deviceRecordID(deviceID, in: group.zoneID))])
+    }
+
+    private func sendNow(_ engine: CKSyncEngine) async {
+        do {
+            try await engine.sendChanges()
+        } catch {
+            // 届かなかった分は CKSyncEngine が持っていて、つながったら送り直す。
+            log.error("すぐには送れませんでした: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    // MARK: グループ
+
+    private func group(id: UUID?) -> CloudGroup? {
+        guard let id else { return nil }
+        return groups.values.first { $0.id == id }
+    }
+
+    private func engine(for group: CloudGroup) -> CKSyncEngine? {
+        group.isOwner ? privateEngine : sharedEngine
+    }
+
+    private func removeGroup(_ zoneName: String, notice newNotice: String?) {
+        guard let group = groups.removeValue(forKey: zoneName) else { return }
+        history?.removeAll(groupID: group.id)
+        systemFields = systemFields.filter { !$0.key.hasPrefix(zoneName + "/") }
+        savedProfiles[zoneName] = nil
+        for engine in [privateEngine, sharedEngine].compactMap({ $0 }) {
+            let stale = engine.state.pendingRecordZoneChanges.filter { change in
+                switch change {
+                case .saveRecord(let id), .deleteRecord(let id): id.zoneID.zoneName == zoneName
+                @unknown default: false
+                }
+            }
+            if !stale.isEmpty { engine.state.remove(pendingRecordZoneChanges: stale) }
+        }
+        if group.isPaired, let newNotice { notice = newNotice }
+        saveGroups()
+        saveSystemFields()
+        changed()
+    }
+
+    // MARK: iCloud の状態
+
+    /// リンクを開いてアプリが起きた直後でも使えるように、始めていなければ始め、状態を確かめる。
+    private func ensureAvailable() async throws {
+        if !started { await start() }
+        if status != .available || me == nil { await refreshAccount() }
+        guard status == .available, me != nil else { throw CloudSyncError.notAvailable }
+    }
+
+    private func refreshAccount() async {
+        guard let container else { return }
+        do {
+            switch try await container.accountStatus() {
+            case .available:
+                status = .available
+                if me == nil {
+                    me = try await container.userRecordID().recordName
+                    UserDefaults.standard.set(me, forKey: Self.meKey)
+                }
+                enqueueDevices()
+            case .noAccount:
+                status = .noAccount
+            case .restricted:
+                status = .restricted
+            default:
+                status = .unavailable
+            }
+        } catch {
+            log.error("iCloud の状態を確かめられませんでした: \(error.localizedDescription, privacy: .public)")
+            status = .unavailable
+        }
+        notify()
+    }
+
+    // MARK: 知らせる
+
+    /// 一枚が変わったとき。ウィジェットの一枚を選び直し、画面に知らせる。
+    private func changed() {
+        WidgetFeed.refresh(groups: Array(groups.values), me: me, store: history)
+        notify()
+    }
+
+    private func notify() {
+        Task { @MainActor in
+            NotificationCenter.default.post(name: .cloudDidChange, object: nil)
+        }
+    }
+
+    // MARK: 保存
+
+    private func fieldKey(_ recordID: CKRecord.ID) -> String {
+        "\(recordID.zoneID.zoneName)/\(recordID.recordName)"
+    }
+
+    private func stateURL(_ scope: CKDatabase.Scope) -> URL? {
+        directory?.appending(path: scope == .shared ? "state-shared.json" : "state-private.json")
+    }
+
+    private func loadState(_ scope: CKDatabase.Scope) -> CKSyncEngine.State.Serialization? {
+        guard let url = stateURL(scope) else { return nil }
+        return Self.read(CKSyncEngine.State.Serialization.self, from: url)
+    }
+
+    private func saveState(_ state: CKSyncEngine.State.Serialization, scope: CKDatabase.Scope) {
+        guard let url = stateURL(scope) else { return }
+        Self.write(state, to: url)
+    }
+
+    private func saveGroups() {
+        try? groupStore?.save(groups.values.sorted { $0.createdAt < $1.createdAt })
+    }
+
+    private func saveSystemFields() {
+        guard let directory else { return }
+        Self.write(systemFields, to: directory.appending(path: "system-fields.json"))
+        Self.write(savedProfiles, to: directory.appending(path: "saved-profiles.json"))
+    }
+
+    private static func read<T: Decodable>(_ type: T.Type, from url: URL) -> T? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(T.self, from: data)
+    }
+
+    private static func write<T: Encodable>(_ value: T, to url: URL) {
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? JSONEncoder().encode(value).write(to: url, options: .atomic)
+    }
+
+    // MARK: 小さな道具
+
+    /// まだ誰も使っていない一度だけのリンク。無ければ、ふつうのリンク。
+    private static func inviteURL(in share: CKShare) -> URL? {
+        if let pending = share.participants.first(where: { $0.role != .owner && $0.acceptanceStatus == .pending }),
+           let url = share.oneTimeURL(for: pending.participantID) {
+            return url
+        }
+        return share.url
+    }
+
+    private static func isGone(_ error: Error) -> Bool {
+        guard let error = error as? CKError else { return false }
+        return error.code == .unknownItem || error.code == .zoneNotFound || error.code == .userDeletedZone
+    }
+
+    /// 画面に出す言葉に直す。
+    static func friendly(_ error: Error) -> Error {
+        if error is CloudSyncError { return error }
+        guard let error = error as? CKError else { return error }
+        let message: String = switch error.code {
+        case .networkUnavailable, .networkFailure: "インターネットにつながっていません。"
+        case .notAuthenticated: "iCloud にサインインしてください。"
+        case .quotaExceeded: "iCloud の空きが足りません。"
+        case .unknownItem, .participantMayNeedVerification: "このリンクは使えません。新しいリンクを作ってもらってください。"
+        // コンテナが無い・権限が無い（開発の設定の誤り）。
+        case .badContainer, .missingEntitlement: "iCloud の準備ができていません。"
+        case .serviceUnavailable, .requestRateLimited, .zoneBusy: "iCloud が混み合っています。少し待ってから試してください。"
+        default: "うまくいきませんでした。もう一度試してください。"
+        }
+        return NSError(domain: "Inkling", code: error.code.rawValue, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+}

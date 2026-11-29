@@ -1,6 +1,5 @@
 import Observation
 import PencilKit
-import WidgetKit
 
 /// 描く画面の状態。PKCanvasView は1つだけ作り、ここで持つ。
 @MainActor
@@ -11,30 +10,31 @@ final class CanvasModel: NSObject, PKCanvasViewDelegate {
     var color: InkColor = .sumi { didSet { applyTool() } }
     var width: InkWidth = .regular { didSet { applyTool() } }
     var erasing = false { didSet { applyTool() } }
-    /// 試作では自分で選ぶ。M2 から、相手が置いたウィジェットに合わせる（要件 D-2）。
-    private(set) var shape: PaperShape = .small
-    /// 描いた後に紙の形を変えようとしたときの、確かめを待っている形。
-    var pendingShape: PaperShape?
+    /// 宛先の人が置いたウィジェットの形に合わせる。送る人が変えることもできる（要件 D-2・G-6）。
+    private(set) var shape: PaperShape = .small { didSet { revision += 1 } }
     /// 紙の上に置いた文字（要件 F-15）。
-    private(set) var texts: [TextItem] = []
+    private(set) var texts: [TextItem] = [] { didSet { revision += 1 } }
     /// 打ち始めた文字。シートを出すために使う。
     var editingText: TextItem?
     /// シートで打っている途中の文字。描きかけ（F-12）に含めるために、シートから写してもらう。
     @ObservationIgnored var editingDraft: TextItem?
     /// 文字を打つときの大きさ（最後に選んだもの）。
     var textSize: TextSize = .medium
-    /// ウィジェットが測った、絵が入る枠の寸法。M2 からは相手の Device から受け取る（要件 T-30）。
-    private(set) var measuredSizes: [PaperShape: WidgetSizeRecord] = [:]
+    /// 宛先の人のウィジェットが測った、絵が入る枠の寸法。ひとり使いは自分のウィジェット、ふたりは相手の Device から（要件 T-30）。
+    private(set) var measuredSizes: [WidgetPlacement: WidgetSizeRecord] = [:]
+    /// 紙の中身（線・文字・形）が変わるたびに増える。相手の見え方の見本を描き直すために使う。
+    private(set) var revision = 0
     private(set) var hasStrokes = false
     private(set) var canUndo = false
     private(set) var lastError: String?
     @ObservationIgnored private var draftTask: Task<Void, Never>?
 
     // MARK: 取り消し
-    /// 線と文字をまとめた、ある時点の紙。「ひとつ戻す」はこれを1つ前に戻す。
+    /// 線・文字・紙の形をまとめた、ある時点の紙。「ひとつ戻す」はこれを1つ前に戻す。
     private struct Snapshot {
         var drawing: PKDrawing
         var texts: [TextItem]
+        var shape: PaperShape
     }
     @ObservationIgnored private var history: [Snapshot] = []
     /// いま canvas に入っている線。PencilKit からの変更の知らせが、利用者の操作か、こちらで入れたものかを見分ける。
@@ -57,12 +57,23 @@ final class CanvasModel: NSObject, PKCanvasViewDelegate {
         canvas.contentInsetAdjustmentBehavior = .never
         applyTool()
         refreshMeasuredSizes()
-        shape = PaperShape.largestMeasured(in: measuredSizes) ?? .small
+        shape = PaperShape.preferred(for: measuredSizes.keys) ?? .small
         restoreDraft()
     }
 
     func refreshMeasuredSizes() {
         measuredSizes = SharedStore.widgetSizes()
+    }
+
+    /// 宛先が変わったとき・相手の寸法が届いたときに、紙の形を宛先のウィジェットに合わせ直す。
+    /// 描きかけがあるときは形を変えない（はみ出した線が消えないように）。
+    func useRecipientSizes(_ sizes: [WidgetPlacement: WidgetSizeRecord]) {
+        let changed = sizes != measuredSizes
+        measuredSizes = sizes
+        if changed, !hasContent, let preferred = PaperShape.preferred(for: sizes.keys) {
+            shape = preferred
+        }
+        if changed { revision += 1 }
     }
 
     func select(_ ink: InkColor) {
@@ -81,39 +92,31 @@ final class CanvasModel: NSObject, PKCanvasViewDelegate {
 
     // MARK: 紙の形
 
-    /// 紙の形を変える。描いた後なら、はみ出るかもしれないので確かめを出す。
+    /// 紙の形を変える。確かめは出さず、すぐ変える（描いた後でも「ひとつ戻す」で元の形に戻せる）。
+    /// はみ出した線は紙の外に隠れ、送るときには入らない。
     func requestShape(_ newShape: PaperShape) {
         guard newShape != shape else { return }
-        if hasContent {
-            pendingShape = newShape
-        } else {
-            shape = newShape
-            saveDraftSoon()
-        }
-    }
-
-    func confirmShapeChange() {
-        guard let pendingShape else { return }
-        shape = pendingShape
-        self.pendingShape = nil
+        if hasContent { recordForUndo() }
+        shape = newShape
         saveDraftSoon()
     }
 
     // MARK: 取り消し
 
-    /// 1つ前の紙に戻す。線を引く・消しゴム・文字を置く・直す・動かす・消す、のどれでも戻せる。
+    /// 1つ前の紙に戻す。線を引く・消しゴム・文字を置く・直す・動かす・消す・紙の形を変える、のどれでも戻せる。
     func undo() {
         guard let snapshot = history.popLast() else { return }
         lastDrawing = snapshot.drawing
         canvas.drawing = snapshot.drawing
         texts = snapshot.texts
+        shape = snapshot.shape
         hasStrokes = !snapshot.drawing.strokes.isEmpty
         canUndo = !history.isEmpty
         saveDraftSoon()
     }
 
     private func recordForUndo(drawing: PKDrawing? = nil) {
-        history.append(Snapshot(drawing: drawing ?? canvas.drawing, texts: texts))
+        history.append(Snapshot(drawing: drawing ?? canvas.drawing, texts: texts, shape: shape))
         if history.count > Self.historyLimit { history.removeFirst() }
         canUndo = true
     }
@@ -199,7 +202,8 @@ final class CanvasModel: NSObject, PKCanvasViewDelegate {
     // MARK: 投函
 
     /// 投函。App Group に置き、ウィジェットを描き直させる。紙は白に戻し、描きかけも消す。
-    func post(canvasSize: CGSize, group: DoodleGroup) -> StoredDoodle? {
+    /// 紙の一枚をまとめて deliver に渡す（綴りに残す・iCloud に送る）。渡せたら紙を白に戻す。
+    func post(canvasSize: CGSize, group: DoodleGroup, from: String, fromID: String?, deliver: (StoredDoodle) throws -> Void) -> StoredDoodle? {
         let paper = CGRect(origin: .zero, size: canvasSize)
         // 紙の外にしかない線は送らない（紙の形を変えた後に、見えないまま届くのを防ぐ）。
         var drawing = canvas.drawing
@@ -213,7 +217,8 @@ final class CanvasModel: NSObject, PKCanvasViewDelegate {
             drawing: drawing,
             meta: DoodleMeta(
                 id: UUID(),
-                from: "自分",
+                from: from,
+                fromID: fromID,
                 sentAt: .now,
                 shape: shape,
                 canvasWidth: canvasSize.width,
@@ -223,13 +228,12 @@ final class CanvasModel: NSObject, PKCanvasViewDelegate {
             )
         )
         do {
-            try SharedStore.saveLatest(doodle)
+            try deliver(doodle)
             lastError = nil
         } catch {
-            lastError = "保存できませんでした。もう一度投函してください。"
+            lastError = "もう一度試してください。"
             return nil
         }
-        WidgetCenter.shared.reloadAllTimelines()
         resetPaper()
         // 次の一枚は、ペンから始める。
         erasing = false
@@ -253,6 +257,7 @@ final class CanvasModel: NSObject, PKCanvasViewDelegate {
                 lastDrawing = drawing
             }
             hasStrokes = !drawing.strokes.isEmpty
+            revision += 1
             saveDraftSoon()
         }
     }

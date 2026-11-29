@@ -49,6 +49,6 @@ struct StorageDecodingTests {
         calendar.timeZone = .current
         let sentAt = Date.now
         let meta = DoodleMeta(id: UUID(), from: "あおい", sentAt: sentAt, shape: .small, canvasWidth: 100, canvasHeight: 100, texts: [item])
-        #expect(meta.accessibilityText(relativeTo: sentAt).hasPrefix("あおい からの落書き「またね」、"))
+        #expect(meta.accessibilityText(relativeTo: sentAt).hasPrefix("あおい からの絵「またね」、"))
     }
 }

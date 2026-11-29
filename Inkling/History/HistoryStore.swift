@@ -1,8 +1,9 @@
 import Foundation
 
-/// 綴り（要件 F-7）。投函した一枚を、1枚につき1つのファイルで残す。
-/// 試作（M0）ではこの端末の中だけ。M2 から iCloud の共有ゾーンの写しになる（要件 T-2）。
-struct HistoryStore {
+/// 綴り（要件 F-7）。一枚を、1枚につき1つのファイルで残す。
+/// ひとり使いの一枚はこの端末の中だけ。ふたりの一枚は、iCloud の共有ゾーンの写し（要件 T-2。CloudSync が書く）。
+/// どのグループの一枚かは、添え書きの groupID で分ける。
+struct HistoryStore: Sendable {
     let directory: URL
 
     /// アプリの Application Support の中の history。
@@ -29,6 +30,19 @@ struct HistoryStore {
                 return (try? decoder.decode(DoodleFile.self, from: data))?.doodle
             }
             .sorted { $0.meta.sentAt > $1.meta.sentAt }
+    }
+
+    /// 1枚だけ読む（iCloud に送るときに使う）。
+    func load(_ id: UUID) -> StoredDoodle? {
+        guard let data = try? Data(contentsOf: url(for: id)) else { return nil }
+        return (try? DoodleFile.decoder().decode(DoodleFile.self, from: data))?.doodle
+    }
+
+    /// あるグループの一枚を全部消す（解除・抜けたとき。要件 T-18・G-8）。
+    func removeAll(groupID: UUID) {
+        for doodle in all() where doodle.meta.groupID == groupID {
+            try? remove(doodle.id)
+        }
     }
 
     func remove(_ id: UUID) throws {

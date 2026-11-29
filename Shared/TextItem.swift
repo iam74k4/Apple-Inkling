@@ -65,6 +65,15 @@ enum TextSize: String, Codable, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    /// 大きさの切り替えに出す記号。
+    var symbol: String {
+        switch self {
+        case .small: "textformat.size.smaller"
+        case .medium: "textformat.size"
+        case .large: "textformat.size.larger"
+        }
+    }
+
     /// 知らない値は、中として読む。
     init(from decoder: Decoder) throws {
         let raw = try decoder.singleValueContainer().decode(String.self)

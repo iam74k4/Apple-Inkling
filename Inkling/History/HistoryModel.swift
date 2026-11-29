@@ -1,6 +1,5 @@
 import Observation
 import UIKit
-import WidgetKit
 
 /// 綴りの状態（要件 F-7・F-8）。描く画面の上に並べる一枚と、その小さな絵を持つ。
 @MainActor
@@ -14,45 +13,47 @@ final class HistoryModel {
     /// 小さな絵の作り置き。並べ直すたびに作り直さないように、一枚と明暗ごとに覚えておく。
     @ObservationIgnored private var thumbnails: [String: UIImage] = [:]
 
+    /// いま並べているグループ（宛先）。ひとり使いの一枚と、ふたりの一枚を分けて並べる。
+    var groupID: UUID = DoodleGroup.solo.id {
+        didSet { if groupID != oldValue { reload() } }
+    }
+
     init(store: HistoryStore? = .standard) {
         self.store = store
         reload()
     }
 
     func reload() {
-        items = store?.all() ?? []
+        let groupID = groupID
+        items = (store?.all() ?? []).filter { ($0.meta.groupID ?? DoodleGroup.solo.id) == groupID }
         latestID = SharedStore.loadLatest()?.id
     }
 
-    func add(_ doodle: StoredDoodle) {
-        do {
-            try store?.add(doodle)
-        } catch {
-            lastError = "綴りに残せませんでした。"
+    /// 投函した一枚を綴りに残す。残せなければ投函しない（相手にだけ届いて、自分の綴りに無い、を防ぐ）。
+    func add(_ doodle: StoredDoodle) throws {
+        try store?.add(doodle)
+        if (doodle.meta.groupID ?? DoodleGroup.solo.id) == groupID {
+            items.insert(doodle, at: 0)
         }
-        items.insert(doodle, at: 0)
-        latestID = doodle.id
     }
 
-    /// 取り消し（要件 F-8）。綴りから消し、ウィジェットに出ていた一枚なら、ひとつ前の一枚に戻す。
-    func remove(_ doodle: StoredDoodle) {
+    /// 取り消し（要件 F-8）。綴りから消す。ウィジェットの一枚は、呼ぶ側が WidgetFeed で選び直す。
+    @discardableResult
+    func remove(_ doodle: StoredDoodle) -> Bool {
         do {
             try store?.remove(doodle.id)
         } catch {
-            lastError = "取り消せませんでした。もう一度試してください。"
-            return
+            lastError = "もう一度試してください。"
+            return false
         }
         items.removeAll { $0.id == doodle.id }
         thumbnails = thumbnails.filter { !$0.key.hasPrefix(doodle.id.uuidString) }
-        if latestID == doodle.id {
-            if let previous = items.first, (try? SharedStore.saveLatest(previous)) != nil {
-                latestID = previous.id
-            } else {
-                SharedStore.clearLatest()
-                latestID = nil
-            }
-            WidgetCenter.shared.reloadAllTimelines()
-        }
+        return true
+    }
+
+    /// ウィジェットの印を付け直す。
+    func refreshLatest() {
+        latestID = SharedStore.loadLatest()?.id
     }
 
     func clearError() {

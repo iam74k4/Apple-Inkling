@@ -4,8 +4,11 @@ import PencilKit
 /// 一枚の添え書き。線のデータ（PKDrawing）とは別のファイルに置く。
 struct DoodleMeta: Codable, Sendable, Hashable {
     var id: UUID
-    /// 送り主の名前。試作では「自分」。
+    /// 送り主の名前。ひとり使いでは「自分」。
     var from: String
+    /// 送り主の iCloud のユーザーの記録の名前。自分の一枚か、相手の一枚かを見分ける（要件 F-3）。
+    /// ひとり使いの一枚と、前の形のファイルには無い。
+    var fromID: String?
     var sentAt: Date
     var shape: PaperShape
     /// 描いたときの紙の大きさ（ポイント）。ウィジェットの大きさに合わせて縮めるときの元にする。
@@ -18,10 +21,17 @@ struct DoodleMeta: Codable, Sendable, Hashable {
 
     var canvasSize: CGSize { CGSize(width: canvasWidth, height: canvasHeight) }
 
-    init(id: UUID, from: String, sentAt: Date, shape: PaperShape, canvasWidth: Double, canvasHeight: Double, texts: [TextItem] = [], groupID: UUID? = nil) {
+    /// 自分が描いた一枚か。送り主の ID が無い一枚（ひとり使い）は自分の一枚。
+    func isMine(me: String?) -> Bool {
+        guard let fromID else { return true }
+        return fromID == me
+    }
+
+    init(id: UUID, from: String, fromID: String? = nil, sentAt: Date, shape: PaperShape, canvasWidth: Double, canvasHeight: Double, texts: [TextItem] = [], groupID: UUID? = nil) {
         self.groupID = groupID
         self.id = id
         self.from = from
+        self.fromID = fromID
         self.sentAt = sentAt
         self.shape = shape
         self.canvasWidth = canvasWidth
@@ -34,6 +44,7 @@ struct DoodleMeta: Codable, Sendable, Hashable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(UUID.self, forKey: .id)
         from = try container.decode(String.self, forKey: .from)
+        fromID = try container.decodeIfPresent(String.self, forKey: .fromID)
         sentAt = try container.decode(Date.self, forKey: .sentAt)
         shape = try container.decode(PaperShape.self, forKey: .shape)
         canvasWidth = try container.decode(Double.self, forKey: .canvasWidth)
@@ -46,7 +57,7 @@ struct DoodleMeta: Codable, Sendable, Hashable {
     func accessibilityText(relativeTo now: Date) -> String {
         let time = NoteTime.string(for: sentAt, relativeTo: now)
         let words = texts.map(\.text).joined(separator: "、")
-        return words.isEmpty ? "\(from) からの落書き、\(time)" : "\(from) からの落書き「\(words)」、\(time)"
+        return words.isEmpty ? "\(from) からの絵、\(time)" : "\(from) からの絵「\(words)」、\(time)"
     }
 }
 
@@ -94,7 +105,7 @@ struct WidgetTokenRecord: Codable, Sendable {
 
 /// ウィジェットが測った、置かれた大きさごとの「絵が入る枠」の寸法（要件 D-2・T-30）。
 /// ウィジェットの外寸ではなく、余白と添え書きを除いた枠（WidgetLayout.contentSize）。機種によって縦横の比が違う。
-struct WidgetSizeRecord: Codable, Sendable {
+struct WidgetSizeRecord: Codable, Sendable, Hashable {
     var width: Double
     var height: Double
 
@@ -163,26 +174,28 @@ enum SharedStore {
 
     // MARK: ウィジェットの寸法
 
-    static func widgetSizes() -> [PaperShape: WidgetSizeRecord] {
-        var result: [PaperShape: WidgetSizeRecord] = [:]
-        for shape in PaperShape.allCases {
-            if let record: WidgetSizeRecord = readJSON(sizeFile(shape)) { result[shape] = record }
+    /// この端末のウィジェットが測った寸法。外したウィジェットの記録も残っているので、
+    /// いま置かれているものだけを使うときは、アプリが WidgetCenter に聞いて絞る（AppModel）。
+    static func widgetSizes() -> [WidgetPlacement: WidgetSizeRecord] {
+        var result: [WidgetPlacement: WidgetSizeRecord] = [:]
+        for placement in WidgetPlacement.allCases {
+            if let record: WidgetSizeRecord = readJSON(sizeFile(placement)) { result[placement] = record }
         }
         return result
     }
 
     /// ウィジェットが getTimeline のたびに呼ぶ。寸法が変わったときだけ書く。
-    /// 大きさごとに別のファイルにして、置いてある小・中・大が同時に書いても消し合わないようにする。
-    static func recordWidgetSize(_ size: CGSize, for shape: PaperShape) {
+    /// 置き場所ごとに別のファイルにして、置いてある小・中・大・ロック画面が同時に書いても消し合わないようにする。
+    static func recordWidgetSize(_ size: CGSize, for placement: WidgetPlacement) {
         guard size.width > 0, size.height > 0 else { return }
         let record = WidgetSizeRecord(width: size.width, height: size.height)
-        if let current: WidgetSizeRecord = readJSON(sizeFile(shape)),
+        if let current: WidgetSizeRecord = readJSON(sizeFile(placement)),
            current.width == record.width, current.height == record.height { return }
-        writeJSON(record, to: sizeFile(shape))
+        writeJSON(record, to: sizeFile(placement))
     }
 
-    private static func sizeFile(_ shape: PaperShape) -> String {
-        "widget-content-size-\(shape.rawValue).json"
+    private static func sizeFile(_ placement: WidgetPlacement) -> String {
+        "widget-content-size-\(placement.rawValue).json"
     }
 
     // MARK: 設定
