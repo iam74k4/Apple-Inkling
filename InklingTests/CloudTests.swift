@@ -38,6 +38,10 @@ struct CloudGroupTests {
         // 同じ人の古い記録が後から届いても、新しい名前を残す。
         group.upsert(.init(id: "you", name: "あお", updatedAt: Date(timeIntervalSince1970: 5)))
         #expect(group.partner(me: "me")?.name == "あおい")
+        // 自分が誰かまだ分からないときは、自分の Device を相手と取り違えないように、相手なしにする。
+        #expect(group.partner(me: nil) == nil)
+        #expect(group.doodleGroup(me: nil).name == "相手")
+        #expect(group.partnerWidgetSizes(me: nil).isEmpty)
     }
 
     @Test func 読めないグループがあっても残りは読める() throws {
@@ -99,6 +103,17 @@ struct CloudRecordTests {
         #expect(restored.meta.texts.map(\.text) == ["またね"])
         #expect(restored.meta.texts.first?.size == .medium)
         #expect(restored.meta.texts.first?.color == .sumi)
+    }
+
+    @Test func 送り主の欄が無い記録は作った人で見分ける() throws {
+        var original = doodle(groupID: UUID())
+        original.meta.fromID = nil
+        let record = CKRecord(recordType: CloudRecords.doodleType, recordID: CloudRecords.doodleRecordID(original.id, in: zoneID))
+        CloudRecords.fill(record, with: original)
+        // まだ保存していない記録には作った人も無いので、送り主は分からないまま（自分の絵として読む）。
+        let restored = try #require(CloudRecords.doodle(from: record, groupID: UUID(), me: "me"))
+        #expect(restored.meta.fromID == nil)
+        #expect(restored.meta.isMine(me: "me"))
     }
 
     @Test func 線のデータが無い記録は読まない() {
