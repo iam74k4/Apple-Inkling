@@ -153,7 +153,7 @@ struct DoodleWidgetView: View {
                         .resizable()
                         .scaledToFit()
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    Text(lockScreenNote(for: doodle))
+                    Text(note(for: doodle))
                         .font(.system(size: 10, weight: .semibold))
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
@@ -175,7 +175,7 @@ struct DoodleWidgetView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .privacySensitive(entry.hideWhenLocked)
                         .accessibilityLabel(label)
-                    Text("\(doodle.meta.from) ・ \(NoteTime.string(for: doodle.meta.arrivesAt, relativeTo: entry.date))")
+                    Text(note(for: doodle))
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(Color(uiColor: Palette.note))
                         .lineLimit(1)
@@ -198,8 +198,8 @@ struct DoodleWidgetView: View {
         }
     }
 
-    /// ロック画面の添え書き。相手の絵は「あおい ・ 23:05」、自分へ送った絵は時刻だけ（「自分」と出しても意味が無いため）。
-    private func lockScreenNote(for doodle: StoredDoodle) -> String {
+    /// 添え書き（ホーム画面とロック画面で同じ）。相手の絵は「あおい ・ 23:05」、自分へ送った絵は時刻だけ（「自分」と出しても意味が無いため。要件 D-4）。
+    private func note(for doodle: StoredDoodle) -> String {
         let time = NoteTime.string(for: doodle.meta.arrivesAt, relativeTo: entry.date)
         return entry.mine ? time : "\(doodle.meta.from) ・ \(time)"
     }
