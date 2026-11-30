@@ -114,8 +114,8 @@ private struct RecentCard: View {
                 }
                 // 時刻を決めて送り、まだ届いていない絵。届く時刻を下に出す。
                 .overlay(alignment: .bottom) {
-                    if let deliverAt = doodle.meta.deliverAt, !fromPartner, doodle.meta.isWaiting(at: .now) {
-                        WaitingBadge(time: NoteTime.upcoming(deliverAt, relativeTo: .now))
+                    if let deliverAt = doodle.meta.deliverAt, !fromPartner, doodle.meta.isWaiting(at: history.listedAt) {
+                        WaitingBadge(time: NoteTime.upcoming(deliverAt, relativeTo: history.listedAt))
                             .offset(y: 6)
                     }
                 }
@@ -152,8 +152,8 @@ private struct RecentCard: View {
 private extension RecentCard {
     var accessibilityText: String {
         var text = doodle.meta.accessibilityText(relativeTo: .now)
-        if let deliverAt = doodle.meta.deliverAt, !fromPartner, doodle.meta.isWaiting(at: .now) {
-            text += "。\(NoteTime.upcoming(deliverAt, relativeTo: .now)) に届きます"
+        if let deliverAt = doodle.meta.deliverAt, !fromPartner, doodle.meta.isWaiting(at: history.listedAt) {
+            text += "。\(NoteTime.upcoming(deliverAt, relativeTo: history.listedAt)) に届きます"
         }
         if !replies.isEmpty {
             text += "。\(partnerName) からの返事：\(replies.map(\.name).joined(separator: "、"))"

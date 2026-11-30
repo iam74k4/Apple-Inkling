@@ -49,6 +49,25 @@ open Inkling.xcodeproj
 
 招待のリンクは一度だけ使える（iOS 18 の one-time URL）。解除すると、ふたりの端末と iCloud から全部の一枚が消える（要件 T-18）。
 
+### 本番に移す前に（CloudKit Console）
+
+通報（要件 F-9・T-19）は、公開のデータベースに `Report` を作る。公開のデータベースの記録の型は、はじめは誰でも読める（`_world` に Read が付く）。
+このままスキーマを本番に移すと、通報された絵と、描いた人の ID を、ほかの利用者が読めてしまう。本番に移す前に、次の手順で「作れるが読めない」にする。
+
+1. 開発用の環境で一度通報して、`Report` の型を作る（アプリから作ると、型が自動でできる）
+2. CloudKit Console → Schema → Security Roles で、`Report` の権限を次のようにする
+
+   | 役割 | Create | Read | Write |
+   | --- | --- | --- | --- |
+   | `_world`（サインインしていない人も含む全員） | | | |
+   | `_icloud`（サインインしている人） | ✓ | | |
+   | `_creator`（その通報を作った人） | | ✓ | ✓ |
+
+3. 一覧で見られるように、Indexes で `Report` の `recordName` に Queryable の索引を足す
+4. 別の Apple アカウントのシミュレータから `Report` を読めないことと、Console の Records では読めることを確かめてから、Deploy Schema Changes で本番に移す
+
+運営は CloudKit Console の Records で、本番の環境の `Report` を見る。
+
 ## ウィジェットのプッシュの試し打ち（M1）
 
 実機で行う（シミュレータに届くかは未確認）。

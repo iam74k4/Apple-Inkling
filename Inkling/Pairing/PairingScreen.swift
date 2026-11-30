@@ -68,7 +68,8 @@ extension PairingScreen {
                 Button("解除する", role: .destructive) { leave() }
                 Button("やめる", role: .cancel) {}
             } message: {
-                Text("ふたりの絵が、相手の端末からもすべて消えます。")
+                // 解除の前に、残したい絵を画像で保存できると伝える（要件 T-18・F-11）。
+                Text("ふたりの絵が、相手の端末からもすべて消えます。残したい絵は、先に画像で保存できます。")
             }
             .onDisappear { app.pushProfile() }
             .onAppear {

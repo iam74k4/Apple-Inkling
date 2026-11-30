@@ -13,8 +13,18 @@ final class AppModel {
     private(set) var notice: String?
     /// この端末に、いま置かれているウィジェットの置き場所。まだ聞いていなければ nil。
     private(set) var placedWidgets: Set<WidgetPlacement>?
-    /// ふたりの一枚への返事（要件 F-5）。
+    /// ふたりの一枚への返事（要件 F-5）。送っている途中の自分の操作を重ねたもの。
     private(set) var reactions: [StoredReaction] = []
+    /// 押したが、まだ写しに入っていない自分のスタンプ（記録の名前 → 付けたか）。読み直しても一瞬戻らないように重ねる。
+    @ObservationIgnored private var pendingReactions: [String: PendingReaction] = [:]
+    /// スタンプの操作は、押した順に1つずつ送る（続けて押したときに、後の操作が先に入らないように）。
+    @ObservationIgnored private var reactionQueue: Task<Void, Never>?
+
+    private struct PendingReaction {
+        var reaction: StoredReaction
+        var on: Bool
+        var token: UUID
+    }
     /// 宛先のグループ。ひとり使いは DoodleGroup.solo.id。
     var selectedGroupID: UUID {
         didSet { UserDefaults.standard.set(selectedGroupID.uuidString, forKey: Self.selectedKey) }
@@ -39,6 +49,13 @@ final class AppModel {
         morningMinutes = defaults.object(forKey: Self.morningKey) as? Int ?? NoteTime.defaultMorningMinutes
         groups = GroupStore.standard?.load() ?? []
         reactions = ReactionStore.standard?.all() ?? []
+    }
+
+    /// 写しの返事に、送っている途中の自分の操作を重ねる。
+    private func withPending(_ stored: [StoredReaction]) -> [StoredReaction] {
+        var items = stored.filter { pendingReactions[$0.id] == nil }
+        items += pendingReactions.values.filter(\.on).map(\.reaction)
+        return items
     }
 
     /// カップルのグループ（最初の版は1つだけ。要件 P-3）。
@@ -88,7 +105,7 @@ final class AppModel {
         status = snapshot.status
         me = snapshot.me
         groups = snapshot.groups
-        reactions = ReactionStore.standard?.all() ?? []
+        reactions = withPending(ReactionStore.standard?.all() ?? [])
         notice = snapshot.notice ?? snapshot.lastError
         if cloudGroup(id: selectedGroupID)?.isPaired != true {
             // 相手が初めて参加したら、宛先をふたりに切り替える。
@@ -154,9 +171,18 @@ final class AppModel {
         guard let me, let groupID = doodle.meta.groupID, isShared(doodle) else { return }
         let on = !myReactions(to: doodle).contains(kind)
         let reaction = StoredReaction(doodleID: doodle.id, kind: kind, fromID: me, groupID: groupID, createdAt: .now)
+        let token = UUID()
+        pendingReactions[reaction.id] = PendingReaction(reaction: reaction, on: on, token: token)
         reactions.removeAll { $0.id == reaction.id }
         if on { reactions.append(reaction) }
-        Task { await CloudSync.shared.setReaction(kind, on: doodle, to: on) }
+        let previous = reactionQueue
+        reactionQueue = Task {
+            await previous?.value
+            await CloudSync.shared.setReaction(kind, on: doodle, to: on)
+            // 写しに入ったので、重ねるのをやめる（その後にまた押していれば、そちらを残す）。
+            if pendingReactions[reaction.id]?.token == token { pendingReactions[reaction.id] = nil }
+            reactions = withPending(ReactionStore.standard?.all() ?? [])
+        }
     }
 
     /// 相手の名前（その一枚のグループの、自分でないメンバー）。

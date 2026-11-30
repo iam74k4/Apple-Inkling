@@ -21,8 +21,11 @@ final class HistoryModel {
     var me: String? {
         didSet { if me != oldValue { reload() } }
     }
-    /// まだ届いていない相手の一枚のうち、いちばん早く届く時刻（要件 F-21・T-38）。その時刻に並べ直す。
+    /// まだ届いていない一枚のうち、いちばん早く届く時刻（要件 F-21・T-38）。その時刻に並べ直す。
+    /// 相手の一枚はその時刻に並び、自分の一枚はその時刻に「届く時刻」の印が外れる。
     private(set) var nextArrival: Date?
+    /// 最後に並べ直した時刻。届くのを待っている印は、この時刻で出し分ける（並べ直したときに描き直されるように）。
+    private(set) var listedAt: Date = .now
 
     init(store: HistoryStore? = .standard) {
         self.store = store
@@ -34,11 +37,12 @@ final class HistoryModel {
         let groupID = groupID
         let me = me
         let inGroup = (store?.all() ?? []).filter { ($0.meta.groupID ?? DoodleGroup.solo.id) == groupID }
+        listedAt = now
         items = inGroup
             .filter { $0.meta.isVisible(me: me, at: now) }
             .sorted { $0.meta.sortDate(me: me) > $1.meta.sortDate(me: me) }
         nextArrival = inGroup
-            .filter { !$0.meta.isVisible(me: me, at: now) }
+            .filter { $0.meta.isWaiting(at: now) }
             .compactMap(\.meta.deliverAt)
             .min()
         latestID = SharedStore.doodle(at: now)?.id
@@ -49,6 +53,10 @@ final class HistoryModel {
         try store?.add(doodle)
         if (doodle.meta.groupID ?? DoodleGroup.solo.id) == groupID {
             items.insert(doodle, at: 0)
+            // 時刻を決めて送った一枚は、届く時刻に印を外す。
+            if let deliverAt = doodle.meta.deliverAt, doodle.meta.isWaiting(at: .now) {
+                nextArrival = min(nextArrival ?? deliverAt, deliverAt)
+            }
         }
     }
 

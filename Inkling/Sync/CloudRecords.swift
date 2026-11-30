@@ -46,7 +46,7 @@ enum CloudRecords {
 
     /// 一枚の記録の ID は、投函する前に決めた一枚の ID そのもの（要件 R-5）。
     static func doodleRecordID(_ id: UUID, in zoneID: CKRecordZone.ID) -> CKRecord.ID {
-        CKRecord.ID(recordName: id.uuidString, zoneID: zoneID)
+        DoodleRecordID.make(id, in: zoneID)
     }
 
     static func doodleID(of recordID: CKRecord.ID) -> UUID? {

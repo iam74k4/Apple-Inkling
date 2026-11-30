@@ -255,7 +255,7 @@ actor CloudSync: CKSyncEngineDelegate {
             guard change.reaction.fromID == me, let group = group(id: change.reaction.groupID), let engine = engine(for: group) else { continue }
             apply(change, in: group, engine: engine)
             doodleIDs.insert(change.reaction.doodleID)
-            if !change.sent, !touched.contains(where: { $0 === engine }) { touched.append(engine) }
+            if !touched.contains(where: { $0 === engine }) { touched.append(engine) }
         }
         reactionsChanged(for: doodleIDs)
         for engine in touched { await sendNow(engine) }
@@ -263,18 +263,17 @@ actor CloudSync: CKSyncEngineDelegate {
 
     private func apply(_ change: ReactionChange, in group: CloudGroup, engine: CKSyncEngine) {
         let recordID = ReactionRecord.recordID(change.reaction, in: group.zoneID)
-        if change.added {
+        let plan = ReactionPlan.make(for: change, doodleExists: history?.contains(change.reaction.doodleID) ?? false)
+        if plan.keep {
             reactions?.add(change.reaction)
         } else {
             reactions?.remove(id: change.reaction.id)
         }
-        guard !change.sent else { return }
-        if change.added {
-            engine.state.remove(pendingRecordZoneChanges: [.deleteRecord(recordID)])
-            engine.state.add(pendingRecordZoneChanges: [.saveRecord(recordID)])
-        } else {
-            engine.state.remove(pendingRecordZoneChanges: [.saveRecord(recordID)])
-            engine.state.add(pendingRecordZoneChanges: [.deleteRecord(recordID)])
+        // まだ送っていない前の変更は、向きによらず外す。ウィジェットが送り済みのときに、アプリに残っていた逆の変更が
+        // あとから送られて、♡ が元に戻らないように（要件 T-13）。
+        engine.state.remove(pendingRecordZoneChanges: [.saveRecord(recordID), .deleteRecord(recordID)])
+        if let save = plan.send {
+            engine.state.add(pendingRecordZoneChanges: [save ? .saveRecord(recordID) : .deleteRecord(recordID)])
         }
     }
 
@@ -490,6 +489,10 @@ actor CloudSync: CKSyncEngineDelegate {
                 default:
                     break
                 }
+            }
+            // 綴りに無い一枚への返事は残さない（消した一枚に、あとから相手のウィジェットの ♡ が届いた、など）。
+            if let history {
+                reactions?.removeAll { !history.contains($0.doodleID) }
             }
             saveGroups()
             saveSystemFields()

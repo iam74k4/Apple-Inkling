@@ -30,11 +30,12 @@ private struct ReportDialog: ViewModifier {
             } message: { _ in
                 Text("絵が運営に送られます。解除すると、ふたりの絵はすべて消えます。")
             }
+            // 閉じたあとの処理は、閉じたときに1回だけ動かす（OK を押しても、ここを通る）。
             .alert(
                 result ?? "",
                 isPresented: Binding(get: { result != nil }, set: { if !$0 { finish() } })
             ) {
-                Button("OK") { finish() }
+                Button("OK") {}
             }
     }
 
@@ -68,6 +69,7 @@ private struct ReportDialog: ViewModifier {
     }
 
     private func finish() {
+        guard result != nil else { return }
         result = nil
         let left = leftAfterReport
         leftAfterReport = false
