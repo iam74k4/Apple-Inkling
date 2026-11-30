@@ -27,7 +27,7 @@ struct ReplayScreen: View {
                     .clipShape(.rect(cornerRadius: 30, style: .continuous))
                     .shadow(color: .black.opacity(0.10), radius: 18, y: 8)
                     .accessibilityElement()
-                    .accessibilityLabel(doodle.meta.accessibilityText(relativeTo: .now))
+                    .accessibilityLabel(doodle.meta.accessibilityText(relativeTo: .now, mine: isMine))
 
                 if fromPartner {
                     ReactionButtons(selected: app.myReactions(to: doodle)) { kind in
@@ -49,7 +49,7 @@ struct ReplayScreen: View {
                     // 画像で保存（写真に保存・共有）は無料（要件 F-11）。大きな画像は、押して共有するときに作る。
                     ShareLink(
                         item: DoodlePhoto(doodle: doodle),
-                        preview: SharePreview("\(doodle.meta.from) からの絵", image: thumbnail ?? Image(systemName: "scribble"))
+                        preview: SharePreview(doodle.meta.title(mine: isMine), image: thumbnail ?? Image(systemName: "scribble"))
                     ) {
                         Image(systemName: "square.and.arrow.down")
                             .frame(width: 28, height: 28)
@@ -100,6 +100,11 @@ private extension ReplayScreen {
     var title: String {
         let time = NoteTime.string(for: doodle.meta.arrivesAt, relativeTo: .now)
         return doodle.meta.fromID == nil ? time : "\(doodle.meta.from) ・ \(time)"
+    }
+
+    /// 自分が描いた一枚か。
+    var isMine: Bool {
+        doodle.meta.isMine(me: app.me)
     }
 
     /// 相手とつながっているグループの、相手が描いた一枚か。

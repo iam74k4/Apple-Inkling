@@ -1,21 +1,17 @@
 import Foundation
 import WidgetKit
 
-/// ウィジェットに出す一枚を決めて、App Group に置く（要件 F-3・T-26）。
-/// 相手がいるグループがあれば、相手が描いた最新の一枚。なければ、ひとり使いの自分の一枚（要件 F-13）。
+/// ウィジェットに出す一枚を決めて、App Group に置く（要件 F-3・F-13・T-26）。
+/// 相手から届いた一枚と、「自分へ」送った一枚（ひとり使い）のうち、いちばん新しく届いたもの。
+/// ふたりでつながっていても、「自分へ」送れば自分のウィジェットに出る（宛先に「自分」を選んで送っても何も起きない、を防ぐ）。
 /// 自分が相手に送った一枚は、自分のウィジェットには出さない（相手のウィジェットに出る）。
 /// 時刻を決めて送られた相手の一枚は、その時刻になるまで出さない（要件 F-21・T-38）。
 enum WidgetFeed {
     static func pick(from doodles: [StoredDoodle], groups: [CloudGroup], me: String?, now: Date = .now) -> StoredDoodle? {
         let paired = Set(groups.filter { $0.kind != .solo && $0.isPaired }.map(\.id))
-        if !paired.isEmpty {
-            return partnerDoodles(doodles, paired: paired, me: me)
-                .filter { !$0.meta.isWaiting(at: now) }
-                .max { $0.meta.arrivesAt < $1.meta.arrivesAt }
-        }
-        return doodles
-            .filter { ($0.meta.groupID ?? DoodleGroup.solo.id) == DoodleGroup.solo.id }
-            .max { $0.meta.sentAt < $1.meta.sentAt }
+        let fromPartner = partnerDoodles(doodles, paired: paired, me: me).filter { !$0.meta.isWaiting(at: now) }
+        let toSelf = doodles.filter { ($0.meta.groupID ?? DoodleGroup.solo.id) == DoodleGroup.solo.id }
+        return (fromPartner + toSelf).max { $0.meta.arrivesAt < $1.meta.arrivesAt }
     }
 
     /// まだ届いていない相手の一枚のうち、いちばん早く届くもの。ウィジェットはその時刻に、アプリを待たずに切り替える。

@@ -68,6 +68,8 @@ actor CloudSync: CKSyncEngineDelegate {
     private let history: HistoryStore?
     private let reactions: ReactionStore?
     private let groupStore: GroupStore?
+    /// 送れなかった一枚の印（綴りの画面が読む）。
+    private let failed: FailedSends?
     private let directory: URL?
     private let deviceID: UUID
     private let log = Logger(subsystem: "com.iam74k4.Inkling", category: "CloudSync")
@@ -105,6 +107,7 @@ actor CloudSync: CKSyncEngineDelegate {
         history = .standard
         reactions = .standard
         groupStore = .standard
+        failed = .standard
         directory = CloudFiles.directory
         let defaults = UserDefaults.standard
         if let stored = defaults.string(forKey: Self.deviceKey).flatMap(UUID.init(uuidString:)) {
@@ -191,14 +194,20 @@ actor CloudSync: CKSyncEngineDelegate {
     // MARK: 一枚
 
     /// 投函（要件 R-5）。一枚の ID は投函の前に決まっていて、そのまま記録の名前にする。待たずにすぐ送る。
+    /// 送れなかった一枚をもう一度送るときも、これを呼ぶ（「送れなかった」の印を外してから送る）。
     func send(_ doodle: StoredDoodle) async {
         guard let group = group(id: doodle.meta.groupID), let engine = engine(for: group) else { return }
+        if failed?.all().contains(doodle.id) == true {
+            failed?.remove(doodle.id)
+            notify()
+        }
         engine.state.add(pendingRecordZoneChanges: [.saveRecord(CloudRecords.doodleRecordID(doodle.id, in: group.zoneID))])
         await sendNow(engine)
     }
 
     /// 取り消し（要件 F-8）。相手の綴りとウィジェットからも消える。その一枚への返事も一緒に消す。
     func delete(_ doodle: StoredDoodle) async {
+        failed?.remove(doodle.id)
         guard let group = group(id: doodle.meta.groupID), let engine = engine(for: group) else { return }
         enqueueDeletion(of: doodle, in: group, engine: engine)
         changed()
@@ -211,6 +220,7 @@ actor CloudSync: CKSyncEngineDelegate {
         var touched: [CKSyncEngine] = []
         for doodle in (history?.all() ?? []) where doodle.meta.isMine(me: me) {
             try? history?.remove(doodle.id)
+            failed?.remove(doodle.id)
             if let group = group(id: doodle.meta.groupID), let engine = engine(for: group) {
                 enqueueDeletion(of: doodle, in: group, engine: engine)
                 if !touched.contains(where: { $0 === engine }) { touched.append(engine) }
@@ -314,14 +324,21 @@ actor CloudSync: CKSyncEngineDelegate {
         if let waiting = groups.values.first(where: { $0.kind == .couple && $0.isOwner && !$0.isPaired }) {
             if waiting.shareURL != nil { return waiting }
             let shareID = CKRecord.ID(recordName: CKRecordNameZoneWideShare, zoneID: waiting.zoneID)
-            if let share = try? await container.privateCloudDatabase.record(for: shareID) as? CKShare,
-               let url = Self.inviteURL(in: share),
-               var current = groups[waiting.zoneName] {
-                current.shareURL = url
-                groups[current.zoneName] = current
-                saveGroups()
-                notify()
-                return current
+            do {
+                if let share = try await container.privateCloudDatabase.record(for: shareID) as? CKShare,
+                   let url = Self.inviteURL(in: share),
+                   var current = groups[waiting.zoneName] {
+                    current.shareURL = url
+                    groups[current.zoneName] = current
+                    saveGroups()
+                    notify()
+                    return current
+                }
+            } catch where Self.isGone(error) {
+                // ゾーンか共有の記録が無い。下で閉じて作り直す。
+            } catch {
+                // つながらない・混んでいるなどでは、待っている招待を消さない（相手がいま参加しようとしているかもしれない）。
+                throw Self.friendly(error)
             }
             try? await leave(waiting.id)
         }
@@ -462,7 +479,8 @@ actor CloudSync: CKSyncEngineDelegate {
                 }
             }
             for deletion in changes.deletions {
-                removeGroup(deletion.zoneID.zoneName, notice: "相手が解除しました。")
+                let isOwner = groups[deletion.zoneID.zoneName]?.isOwner ?? false
+                removeGroup(deletion.zoneID.zoneName, notice: SendFailure.zoneGoneNotice(isOwner: isOwner))
             }
             saveGroups()
             notify()
@@ -546,7 +564,8 @@ actor CloudSync: CKSyncEngineDelegate {
         guard var group = groups[record.recordID.zoneID.zoneName] else { return }
         switch record.recordType {
         case CloudRecords.doodleType:
-            if let doodle = CloudRecords.doodle(from: record, groupID: group.id, me: me) {
+            // 取り消して、まだ iCloud から消し終えていない一枚は、取り込み直さない。
+            if !isPendingDeletion(record.recordID), let doodle = CloudRecords.doodle(from: record, groupID: group.id, me: me) {
                 try? history?.add(doodle)
             }
         case CloudRecords.deviceType:
@@ -602,39 +621,46 @@ actor CloudSync: CKSyncEngineDelegate {
                     savedProfiles[zoneName] = CloudProfile(name: member.name, widgetSizes: member.widgetSizes, morningMinutes: member.morningMinutes, timeZone: member.timeZone)
                 }
             } else if record.recordType == CloudRecords.doodleType, let group = groups[zoneName],
-                      let doodle = CloudRecords.doodle(from: record, groupID: group.id, me: me) {
+                      let id = CloudRecords.doodleID(of: record.recordID) {
+                failed?.remove(id)
                 // サーバーが付けた作成日時に置き換える（要件 T-25）。
-                try? history?.add(doodle)
+                // 送っている間に取り消した一枚は書き戻さない（取り消した絵が綴りに戻らないように）。
+                if history?.contains(id) == true, !isPendingDeletion(record.recordID),
+                   let doodle = CloudRecords.doodle(from: record, groupID: group.id, me: me) {
+                    try? history?.add(doodle)
+                }
             }
         }
         var retry: [CKSyncEngine.PendingRecordZoneChange] = []
         for failure in sent.failedRecordSaves {
             let recordID = failure.record.recordID
             let zoneName = recordID.zoneID.zoneName
-            switch failure.error.code {
-            case .serverRecordChanged:
+            switch SendFailure.classify(failure.error.code) {
+            case .conflict:
                 if let server = failure.error.serverRecord {
                     if server.recordType == CloudRecords.deviceType {
                         // 版の印を新しくして、こちらの名前と寸法で書き直す。
                         systemFields[fieldKey(recordID)] = CloudRecords.systemFields(of: server)
                         retry.append(.saveRecord(recordID))
-                    } else {
+                    } else if server.recordType != CloudRecords.doodleType
+                                || CloudRecords.doodleID(of: server.recordID).map({ history?.contains($0) == true }) == true {
                         apply(server)
                     }
                 }
             case .unknownItem:
                 systemFields[fieldKey(recordID)] = nil
                 if CloudRecords.isDevice(recordID) { retry.append(.saveRecord(recordID)) }
-            case .zoneNotFound, .userDeletedZone:
-                removeGroup(zoneName, notice: "相手が解除しました。")
-            case .quotaExceeded:
-                // 招いた人の iCloud がいっぱいだと、ふたりとも書けない（要件 T-21）。
-                lastError = "招待した人の iCloud の空きが足りないため、送れませんでした。"
-            case .networkFailure, .networkUnavailable, .zoneBusy, .serviceUnavailable, .requestRateLimited, .notAuthenticated, .accountTemporarilyUnavailable, .operationCancelled:
+            case .zoneGone:
+                removeGroup(zoneName, notice: SendFailure.zoneGoneNotice(isOwner: groups[zoneName]?.isOwner ?? false))
+            case .retryLater:
                 break // CKSyncEngine があとで送り直す
-            default:
+            case .failed(let message):
                 log.error("送れませんでした: \(failure.error.localizedDescription, privacy: .public)")
-                lastError = "送れなかった絵があります。"
+                lastError = message
+                // 一枚なら「送れなかった」の印を付ける。綴りの絵を長押しして、もう一度送れる。
+                if let id = CloudRecords.doodleID(of: recordID), history?.contains(id) == true {
+                    failed?.insert(id)
+                }
             }
         }
         if !retry.isEmpty { engine.state.add(pendingRecordZoneChanges: retry) }
@@ -702,6 +728,16 @@ actor CloudSync: CKSyncEngineDelegate {
     private func enqueueDevice(for group: CloudGroup) {
         guard me != nil, !profile.name.isEmpty, savedProfiles[group.zoneName] != profile, let engine = engine(for: group) else { return }
         engine.state.add(pendingRecordZoneChanges: [.saveRecord(CloudRecords.deviceRecordID(deviceID, in: group.zoneID))])
+    }
+
+    /// その記録を消すのを、まだ送っていないか（取り消したばかり）。
+    private func isPendingDeletion(_ recordID: CKRecord.ID) -> Bool {
+        [privateEngine, sharedEngine].compactMap { $0 }.contains { engine in
+            engine.state.pendingRecordZoneChanges.contains { change in
+                if case .deleteRecord(let id) = change { return id == recordID }
+                return false
+            }
+        }
     }
 
     private func sendNow(_ engine: CKSyncEngine) async {

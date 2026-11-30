@@ -44,7 +44,8 @@ struct CanvasScreen: View {
                     checkedID: checkedID,
                     onOpen: { replaying = $0 },
                     onRemove: { removing = $0 },
-                    onReport: { reporting = $0 }
+                    onReport: { reporting = $0 },
+                    onRetry: { retry($0) }
                 )
                 paper
             }
@@ -76,23 +77,23 @@ struct CanvasScreen: View {
                 PairingScreen()
             }
             .sheet(isPresented: $pickingTime) {
-                DeliveryTimeSheet(initial: app.partnerMorning() ?? .now.addingTimeInterval(60 * 60)) { date in
+                DeliveryTimeSheet(initial: app.partnerMorning() ?? .now.addingTimeInterval(60 * 60), partnerTimeZone: app.partnerTimeZone()) { date in
                     post(deliverAt: date)
                 }
                 .presentationDetents([.large])
             }
             .reportDialog(for: $reporting)
             .confirmationDialog(
-                "この絵を取り消しますか？",
+                removingShared ? "この絵を取り消しますか？" : "この絵を消しますか？",
                 isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
                 titleVisibility: .visible,
                 presenting: removing
             ) { doodle in
-                Button("取り消す", role: .destructive) { remove(doodle) }
+                Button(removingShared ? "取り消す" : "消す", role: .destructive) { remove(doodle) }
                 Button("やめる", role: .cancel) {}
             } message: { _ in
                 // ふたりの絵は相手の画面からも消えるので、そのときだけ一言添える。
-                if group.kind != .solo { Text("相手の画面からも消えます。") }
+                if removingShared { Text("相手の画面からも消えます。") }
             }
             .alert(
                 "送れませんでした",
@@ -152,10 +153,13 @@ struct CanvasScreen: View {
                 history.reload()
                 app.refreshWidget()
             }
-            // ウィジェットを押したときは、その一枚を描いた順に見せる（要件 F-20）。
+            // ウィジェットを押したときは、ウィジェットに出ていたその一枚を描いた順に見せる（要件 F-20）。
             .onOpenURL { url in
-                guard url.scheme == "inkling", url.host == "latest", let latest = SharedStore.doodle(at: .now) else { return }
-                replaying = latest
+                if let doodle = Self.doodle(for: url) { replaying = doodle }
+            }
+            // 相手の一枚を開いたら、新しく届いた印を外す。
+            .onChange(of: replaying?.id) { _, _ in
+                if let replaying { history.markSeen(replaying) }
             }
             .onChange(of: scenePhase) { _, phase in
                 switch phase {
@@ -249,7 +253,9 @@ struct CanvasScreen: View {
             Menu {
                 Picker("宛先", selection: Binding(get: { app.selectedGroupID }, set: { app.selectedGroupID = $0 })) {
                     ForEach(app.destinations) { destination in
-                        Label(destination.name, systemImage: destination.kind == .solo ? "person" : "heart")
+                        // まだ開いていない絵がある宛先は、記号を塗りつぶして知らせる。
+                        let hasNew = history.groupsWithNew.contains(destination.id)
+                        Label(destination.name, systemImage: destination.kind == .solo ? "person" : (hasNew ? "heart.fill" : "heart"))
                             .tag(destination.id)
                     }
                 }
@@ -259,6 +265,12 @@ struct CanvasScreen: View {
                 }
             } label: {
                 HStack(spacing: 3) {
+                    // ほかの宛先に、まだ開いていない絵があるときの朱の点。
+                    if newElsewhere {
+                        Circle()
+                            .fill(Color(uiColor: InkColor.shu.swatchColor))
+                            .frame(width: 7, height: 7)
+                    }
                     Text("\(group.name)へ")
                         .font(.headline)
                     Image(systemName: "chevron.down")
@@ -267,12 +279,23 @@ struct CanvasScreen: View {
                 }
                 .foregroundStyle(.primary)
             }
-            .accessibilityLabel("宛先：\(group.name)")
+            .accessibilityLabel(newElsewhere ? "宛先：\(group.name)。ほかの宛先に新しい絵があります" : "宛先：\(group.name)")
             .accessibilityHint("押すと、宛先を切り替えられます")
+        }
+        // まだふたりで使っていなければ、始める入口を左上に記号で出す（メニューの奥に隠さない）。
+        if app.couple?.isPaired != true {
+            ToolbarItem(placement: .topBarLeading) {
+                Button("ふたりで使う", systemImage: "person.2.badge.plus") {
+                    showingPairing = true
+                }
+            }
         }
         ToolbarItemGroup(placement: .topBarTrailing) {
             Button("ひとつ戻す", systemImage: "arrow.uturn.backward", action: model.undo)
                 .disabled(!model.canUndo)
+            // 紙を白に戻す。「ひとつ戻す」で元に戻せる。
+            Button("白に戻す", systemImage: "trash", action: model.clearPaper)
+                .disabled(!model.hasContent)
             Button("設定", systemImage: "gearshape") {
                 showingSettings = true
             }
@@ -357,11 +380,37 @@ struct CanvasScreen: View {
         return result
     }
 
+    /// 取り消そうとしている絵が、ふたりの絵か（相手の画面からも消える）。
+    private var removingShared: Bool {
+        guard let removing else { return false }
+        return app.cloudGroup(id: removing.meta.groupID) != nil
+    }
+
+    /// いま開いていない宛先に、まだ開いていない絵があるか。
+    private var newElsewhere: Bool {
+        !history.groupsWithNew.subtracting([app.selectedGroupID]).isEmpty
+    }
+
+    /// ウィジェットから開いた URL の一枚。inkling://doodle/<ID> はその一枚、inkling://latest はいまの一枚（前の版のウィジェット）。
+    static func doodle(for url: URL, store: HistoryStore? = .standard, now: Date = .now) -> StoredDoodle? {
+        guard url.scheme == "inkling" else { return nil }
+        if url.host == "doodle", let id = UUID(uuidString: url.lastPathComponent) {
+            if let stored = store?.load(id) { return stored }
+            // 綴りにまだ入っていない（アプリが取りに行く前）なら、ウィジェットの写しから探す。
+            return [SharedStore.loadUpcoming(), SharedStore.loadLatest()]
+                .compactMap { $0 }
+                .first { $0.id == id && !$0.meta.isWaiting(at: now) }
+        }
+        if url.host == "latest" { return SharedStore.doodle(at: now) }
+        return nil
+    }
+
     /// 時刻を決めて送る道（要件 F-21）。相手とつながっているときだけ。
     private var schedule: InkToolbar.Schedule? {
         guard let morning = app.partnerMorning() else { return nil }
         return InkToolbar.Schedule(
             morning: morning,
+            partnerTimeZone: app.partnerTimeZone(),
             onMorning: { post(deliverAt: app.partnerMorning() ?? morning) },
             onPickTime: { pickingTime = true }
         )
@@ -371,7 +420,8 @@ struct CanvasScreen: View {
     private func post(deliverAt: Date? = nil) {
         let group = group
         let cloudGroup = app.currentCloudGroup
-        let name = group.kind == .solo || app.displayName.isEmpty ? "自分" : app.displayName
+        // ふたりの一枚には、相手に渡した名前を載せる（空にしていても「自分」とは送らない）。
+        let name = group.kind == .solo ? "自分" : app.senderName
         guard let doodle = model.post(
             canvasSize: paperSize,
             group: group,
@@ -389,6 +439,12 @@ struct CanvasScreen: View {
         postCount += 1
         fly(doodle)
         UIAccessibility.post(notification: .announcement, argument: "送りました")
+    }
+
+    /// 送れなかった一枚を、もう一度送る（要件 R-5）。
+    private func retry(_ doodle: StoredDoodle) {
+        history.clearFailed(doodle.id)
+        Task { await CloudSync.shared.send(doodle) }
     }
 
     /// 取り消し（要件 F-8）。ふたりの一枚なら、相手の綴りとウィジェットからも消える。

@@ -37,6 +37,8 @@ struct DoodleEntry: TimelineEntry {
     let hideWhenLocked: Bool
     /// ♡ のボタンを出すか（相手とつながっているグループの、相手の一枚のとき）。
     var canHeart = false
+    /// 自分の一枚か（ひとり使い。VoiceOver で「自分の絵」と読む）。
+    var mine = true
     /// もう ♡ を付けているか。
     var hearted = false
 
@@ -77,8 +79,18 @@ struct DoodleProvider: TimelineProvider {
         let upcoming = SharedStore.loadUpcoming()
         guard let upcoming, WidgetChoice.needsCheck(upcoming, at: now) else { return latest }
         let presence = await WidgetCloud.presence(of: upcoming, context: SharedStore.loadCloudContext())
-        if presence == .gone, SharedStore.loadUpcoming()?.id == upcoming.id {
-            SharedStore.saveUpcoming(nil)
+        if SharedStore.loadUpcoming()?.id == upcoming.id {
+            switch presence {
+            case .gone:
+                SharedStore.saveUpcoming(nil)
+            case .present:
+                // 届いたと確かめられた一枚は、最新の一枚にする（次に描き直すたびに iCloud へ確かめに行かないように）。
+                // アプリが次に動いたときに、綴りから選び直して書き直す。
+                try? SharedStore.saveLatest(upcoming)
+                SharedStore.saveUpcoming(nil)
+            case .unknown:
+                break
+            }
         }
         return WidgetChoice.doodle(latest: latest, upcoming: upcoming, presence: presence, at: now)
     }
@@ -90,8 +102,10 @@ struct DoodleProvider: TimelineProvider {
     private static func makeEntry(_ stored: StoredDoodle?, at date: Date, target: CGSize) -> DoodleEntry {
         guard let stored else { return .empty(at: date) }
         var entry = DoodleEntry(date: date, doodle: stored, target: target, hideWhenLocked: SharedStore.settings().hideWhenLocked)
+        let cloud = SharedStore.loadCloudContext()
+        entry.mine = stored.meta.isMine(me: cloud?.me)
         // ♡ は、相手とつながっているグループの、相手の一枚にだけ付けられる。
-        if let cloud = SharedStore.loadCloudContext(), let me = cloud.me, let groupID = stored.meta.groupID,
+        if let cloud, let me = cloud.me, let groupID = stored.meta.groupID,
            cloud.zone(for: groupID) != nil, !stored.meta.isMine(me: me) {
             entry.canHeart = true
             let heart = StoredReaction(doodleID: stored.id, kind: .heart, fromID: me, groupID: groupID, createdAt: date)
@@ -119,7 +133,8 @@ struct DoodleWidgetView: View {
 
     var body: some View {
         content
-            .widgetURL(URL(string: "inkling://latest"))
+            // 押したら、ウィジェットに出ているその一枚を開く（アプリが選び直した別の一枚を開かないように）。
+            .widgetURL(entry.doodle.flatMap { URL(string: "inkling://doodle/\($0.id.uuidString)") } ?? URL(string: "inkling://latest"))
             .containerBackground(for: .widget) {
                 Color(uiColor: Palette.paper)
             }
@@ -129,14 +144,26 @@ struct DoodleWidgetView: View {
     private var content: some View {
         if let doodle = entry.doodle {
             let image = render(doodle)
-            let label = doodle.meta.accessibilityText(relativeTo: entry.date)
+            let label = doodle.meta.accessibilityText(relativeTo: entry.date, mine: entry.mine)
             if family == .accessoryRectangular {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFit()
-                    .padding(WidgetLayout.accessoryInset)
-                    .privacySensitive(entry.hideWhenLocked)
-                    .accessibilityLabel(label)
+                // ロック画面でも、誰からの絵かと時刻を下に1行で出す（要件 D-4）。
+                // 「ロック中は隠す」では、絵と一緒に名前も隠す（誰とやりとりしているかを見せないように。要件 D-6）。
+                VStack(spacing: 0) {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    Text(lockScreenNote(for: doodle))
+                        .font(.system(size: 10, weight: .semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(height: WidgetLayout.accessoryFooter, alignment: .bottom)
+                }
+                .padding(WidgetLayout.accessoryInset)
+                .privacySensitive(entry.hideWhenLocked)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(label)
             } else {
                 // 絵の枠と添え書きの高さは WidgetLayout と同じにする（アプリの紙の形がこの枠に合うように）。
                 // VoiceOver では、絵と添え書きを1つにまとめて読み、♡ のボタンは別に読む。
@@ -169,6 +196,12 @@ struct DoodleWidgetView: View {
         } else {
             emptyState
         }
+    }
+
+    /// ロック画面の添え書き。相手の絵は「あおい ・ 23:05」、自分へ送った絵は時刻だけ（「自分」と出しても意味が無いため）。
+    private func lockScreenNote(for doodle: StoredDoodle) -> String {
+        let time = NoteTime.string(for: doodle.meta.arrivesAt, relativeTo: entry.date)
+        return entry.mine ? time : "\(doodle.meta.from) ・ \(time)"
     }
 
     /// ♡ の記号の幅と、押せる所の左の広がり。

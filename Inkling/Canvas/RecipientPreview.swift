@@ -76,7 +76,15 @@ private struct PreviewChip: View {
         let empty = !model.hasContent
         let chip = Group {
             if placement.isLockScreen {
-                picture(fitting: inner)
+                VStack(alignment: .leading, spacing: 0) {
+                    picture(fitting: inner)
+                    // 添え書き（送り主と時刻）の場所（要件 D-4）。
+                    let footer = WidgetLayout.accessoryFooter * scale
+                    Capsule()
+                        .fill(Color.white.opacity(empty || footer < 3 ? 0 : 0.5))
+                        .frame(width: inner.width * 0.35, height: max(1, footer * 0.3))
+                        .frame(height: footer, alignment: .bottom)
+                }
                     .padding(WidgetLayout.accessoryInset * scale)
                     .background(empty ? Color.clear : Color.black.opacity(0.78), in: .rect(cornerRadius: corner, style: .continuous))
                     // ロック画面の見本だと分かるように、角に小さな鍵を置く。
@@ -140,15 +148,18 @@ private struct PreviewChip: View {
             if placement.isLockScreen { .mono }
             else if colorScheme == .dark { .dark }
             else { .light }
+        let key = "\(placement.rawValue)-\(style)-\(size.width)x\(size.height)-\(paperSize.width)x\(paperSize.height)-\(displayScale)"
         let image = paperSize.width > 0 && paperSize.height > 0
-            ? DrawingRenderer.image(
-                of: model.canvas.drawing,
-                texts: model.texts,
-                canvasSize: paperSize,
-                fitting: size,
-                displayScale: displayScale,
-                style: style
-            )
+            ? model.previewImage(key: key) {
+                DrawingRenderer.image(
+                    of: model.canvas.drawing,
+                    texts: model.texts,
+                    canvasSize: paperSize,
+                    fitting: size,
+                    displayScale: displayScale,
+                    style: style
+                )
+            }
             : UIImage()
         return Image(uiImage: image)
             .resizable()

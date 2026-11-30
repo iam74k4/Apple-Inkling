@@ -56,7 +56,43 @@ struct HistoryStore: Sendable {
         try FileManager.default.removeItem(at: url)
     }
 
+    /// 一枚ごとのファイルと、最後に書いた日時（中身は読まない）。
+    func files() -> [(id: UUID, modified: Date)] {
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.contentModificationDateKey]
+        ) else { return [] }
+        return urls.compactMap { url in
+            guard url.pathExtension == "json", let id = UUID(uuidString: url.deletingPathExtension().lastPathComponent) else { return nil }
+            let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+            return (id, modified)
+        }
+    }
+
     private func url(for id: UUID) -> URL {
         directory.appending(path: "\(id.uuidString).json")
+    }
+}
+
+/// 綴りの読み込みの作り置き。iCloud から何か変わるたびに全部の一枚を読み直さず、
+/// 書き換わったファイル（日時が変わったもの）だけを読む（綴りは全部残すので、枚数が増えても重くならないように）。
+struct HistoryCache {
+    private var entries: [UUID: (modified: Date, doodle: StoredDoodle)] = [:]
+
+    /// 新しい順。
+    mutating func doodles(in store: HistoryStore) -> [StoredDoodle] {
+        var next: [UUID: (modified: Date, doodle: StoredDoodle)] = [:]
+        for file in store.files() {
+            if let hit = entries[file.id], hit.modified == file.modified {
+                next[file.id] = hit
+            } else if let doodle = store.load(file.id) {
+                next[file.id] = (file.modified, doodle)
+            }
+        }
+        entries = next
+        return next.values.map(\.doodle).sorted { $0.meta.sentAt > $1.meta.sentAt }
+    }
+
+    mutating func forget(_ id: UUID) {
+        entries[id] = nil
     }
 }

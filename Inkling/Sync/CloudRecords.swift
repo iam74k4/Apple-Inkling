@@ -87,7 +87,8 @@ enum CloudRecords {
         let creator = record.creatorUserRecordID?.recordName
         let meta = DoodleMeta(
             id: id,
-            from: record[DoodleField.fromName] as? String ?? "相手",
+            // 名前が空で届いた一枚（前の版で名前を消して送った、など）は「相手」と出す。
+            from: (record[DoodleField.fromName] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "相手",
             fromID: record[DoodleField.fromID] as? String ?? (creator == CKCurrentUserDefaultName ? me : creator),
             // 並びは、端末の時計ではなく CloudKit が付けた作成日時で決める（要件 T-25）。保存前なら端末の時刻。
             sentAt: record.creationDate ?? record[DoodleField.sentAt] as? Date ?? .now,
