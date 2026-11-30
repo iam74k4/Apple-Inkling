@@ -184,17 +184,19 @@ enum ReactionOutbox {
     }
 }
 
-/// ウィジェットの ♡ ボタンが iCloud に直に書くための手がかり（App Group の cloud-context.json。アプリが書く）。
-struct CloudContext: Codable, Sendable, Equatable {
-    /// 自分の iCloud のユーザーの記録の名前。
-    var me: String?
-    /// 相手とつながっているグループのゾーン。
-    var zones: [Zone]
+/// ウィジェットの操作1つを、写しと iCloud に入れるときの段取り（要件 T-13・T-26）。
+struct ReactionPlan: Equatable, Sendable {
+    /// 写しに残すか（false なら写しから外す）。
+    var keep: Bool
+    /// アプリから iCloud に送る変更。nil なら送らない（ウィジェットが送り済み）。true は保存、false は削除。
+    var send: Bool?
 
-    struct Zone: Codable, Sendable, Equatable {
-        var groupID: UUID
-        var zoneName: String
-        /// ゾーンの持ち主。自分が作ったゾーンなら CKCurrentUserDefaultName（自分のデータベースにある）。
-        var ownerName: String
+    /// doodleExists は、その一枚がまだこの端末の綴りにあるか。
+    /// 消えた一枚への ♡（ウィジェットで押した直後に取り消された、など）は残さず、ウィジェットが書いた記録も消す。
+    /// どちらの向きでも、前の操作でまだ送っていない逆の変更は、呼ぶ側が外す（あとから送られて元に戻らないように）。
+    static func make(for change: ReactionChange, doodleExists: Bool) -> ReactionPlan {
+        let keep = change.added && doodleExists
+        if keep != change.added { return ReactionPlan(keep: false, send: false) }
+        return ReactionPlan(keep: keep, send: change.sent ? nil : keep)
     }
 }

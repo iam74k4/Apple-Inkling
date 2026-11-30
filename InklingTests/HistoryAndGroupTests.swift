@@ -47,6 +47,36 @@ struct HistoryStoreTests {
         #expect(loaded.meta.groupID == DoodleGroup.solo.id)
     }
 
+    @Test func 綴りにあるかを中身を読まずに確かめる() throws {
+        let store = makeStore()
+        let kept = doodle(at: 100)
+        try store.add(kept)
+        #expect(store.contains(kept.id))
+        #expect(!store.contains(UUID()))
+    }
+
+    /// 時刻を決めて送った自分の一枚は、届く時刻に「届く時刻」の印を外すため、その時刻に並べ直す（要件 F-21）。
+    @MainActor
+    @Test func 自分の朝の手紙の届く時刻にも並べ直す() throws {
+        let store = makeStore()
+        // 保存すると秒より細かい所は丸まるので、きりのよい時刻で試す。
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        let mine = StoredDoodle(
+            drawing: PKDrawing(),
+            meta: DoodleMeta(id: UUID(), from: "自分", fromID: "me", sentAt: now.addingTimeInterval(-60), shape: .medium,
+                             canvasWidth: 336, canvasHeight: 128, groupID: DoodleGroup.solo.id, deliverAt: now.addingTimeInterval(600))
+        )
+        try store.add(mine)
+        let model = HistoryModel(store: store)
+        model.me = "me"
+        model.reload(now: now)
+        #expect(model.items.map(\.id) == [mine.id])
+        #expect(model.nextArrival == mine.meta.deliverAt)
+        model.reload(now: now.addingTimeInterval(601))
+        #expect(model.nextArrival == nil)
+        #expect(model.listedAt == now.addingTimeInterval(601))
+    }
+
     @Test func 壊れたファイルがあっても残りは読める() throws {
         let store = makeStore()
         let good = doodle(at: 100)

@@ -48,31 +48,51 @@ struct DoodleEntry: TimelineEntry {
 struct DoodleProvider: TimelineProvider {
     func placeholder(in context: Context) -> DoodleEntry { .empty() }
 
-    func getSnapshot(in context: Context, completion: @escaping (DoodleEntry) -> Void) {
-        completion(makeEntry(at: .now, in: context))
-    }
-
-    func getTimeline(in context: Context, completion: @escaping (Timeline<DoodleEntry>) -> Void) {
-        recordSize(in: context)
-        let now = Date.now
-        // 日付の変わり目にも描き直す（「23:05」を「昨日 23:05」に変えるため。要件 T-12）。
-        var dates = [now, NoteTime.nextMidnight(after: now)]
-        // 時刻を決めて送られた一枚は、その時刻に、アプリを待たずに出す（要件 F-21・T-38）。
-        if let arrival = SharedStore.loadUpcoming()?.meta.deliverAt, arrival > now {
-            dates.append(arrival)
+    func getSnapshot(in context: Context, completion: @escaping @Sendable (DoodleEntry) -> Void) {
+        let target = Self.target(in: context)
+        Task {
+            let now = Date.now
+            completion(Self.makeEntry(await Self.current(at: now), at: now, target: target))
         }
-        let entries = dates.sorted().map { makeEntry(at: $0, in: context) }
-        // 予備として1時間ごとに更新を頼む。ふだんはアプリの投函とプッシュで描き直す。
-        completion(Timeline(entries: entries, policy: .after(now.addingTimeInterval(60 * 60))))
     }
 
-    private func makeEntry(at date: Date, in context: Context) -> DoodleEntry {
-        guard let stored = SharedStore.doodle(at: date) else { return .empty(at: date) }
-        let target = WidgetLayout.contentSize(for: context.displaySize, accessory: context.family == .accessoryRectangular)
+    func getTimeline(in context: Context, completion: @escaping @Sendable (Timeline<DoodleEntry>) -> Void) {
+        recordSize(in: context)
+        let target = Self.target(in: context)
+        Task {
+            let now = Date.now
+            let doodle = await Self.current(at: now)
+            // 日付の変わり目にも描き直す（「23:05」を「昨日 23:05」に変えるため。要件 T-12）。
+            let entries = [now, NoteTime.nextMidnight(after: now)].map { Self.makeEntry(doodle, at: $0, target: target) }
+            // ふだんはアプリの送信とプッシュで描き直す。予備として1時間ごとと、まだ届いていない一枚の時刻に描き直しを頼む。
+            let reload = WidgetChoice.nextReload(after: now, upcoming: SharedStore.loadUpcoming())
+            completion(Timeline(entries: entries, policy: .after(reload)))
+        }
+    }
+
+    /// いま出す一枚。時刻を決めて送られた一枚は、時刻が来たら iCloud にまだあるかを確かめてから出す（要件 F-21・T-38）。
+    /// 送った人が取り消していたら、アプリが動くのを待たずに捨てる。
+    private static func current(at now: Date) async -> StoredDoodle? {
+        let latest = SharedStore.loadLatest()
+        let upcoming = SharedStore.loadUpcoming()
+        guard let upcoming, WidgetChoice.needsCheck(upcoming, at: now) else { return latest }
+        let presence = await WidgetCloud.presence(of: upcoming, context: SharedStore.loadCloudContext())
+        if presence == .gone, SharedStore.loadUpcoming()?.id == upcoming.id {
+            SharedStore.saveUpcoming(nil)
+        }
+        return WidgetChoice.doodle(latest: latest, upcoming: upcoming, presence: presence, at: now)
+    }
+
+    private static func target(in context: Context) -> CGSize {
+        WidgetLayout.contentSize(for: context.displaySize, accessory: context.family == .accessoryRectangular)
+    }
+
+    private static func makeEntry(_ stored: StoredDoodle?, at date: Date, target: CGSize) -> DoodleEntry {
+        guard let stored else { return .empty(at: date) }
         var entry = DoodleEntry(date: date, doodle: stored, target: target, hideWhenLocked: SharedStore.settings().hideWhenLocked)
         // ♡ は、相手とつながっているグループの、相手の一枚にだけ付けられる。
         if let cloud = SharedStore.loadCloudContext(), let me = cloud.me, let groupID = stored.meta.groupID,
-           cloud.zones.contains(where: { $0.groupID == groupID }), !stored.meta.isMine(me: me) {
+           cloud.zone(for: groupID) != nil, !stored.meta.isMine(me: me) {
             entry.canHeart = true
             let heart = StoredReaction(doodleID: stored.id, kind: .heart, fromID: me, groupID: groupID, createdAt: date)
             entry.hearted = ReactionStore.standard?.isOn(heart) ?? false
@@ -128,20 +148,22 @@ struct DoodleWidgetView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .privacySensitive(entry.hideWhenLocked)
                         .accessibilityLabel(label)
-                    HStack(spacing: 4) {
-                        Text("\(doodle.meta.from) ・ \(NoteTime.string(for: doodle.meta.arrivesAt, relativeTo: entry.date))")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(Color(uiColor: Palette.note))
-                            .lineLimit(1)
-                            .accessibilityHidden(true)
-                        Spacer(minLength: 0)
-                        if entry.canHeart {
-                            heartButton(for: doodle)
-                        }
-                    }
-                    .frame(height: WidgetLayout.footer, alignment: .bottom)
+                    Text("\(doodle.meta.from) ・ \(NoteTime.string(for: doodle.meta.arrivesAt, relativeTo: entry.date))")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Color(uiColor: Palette.note))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        // ♡ と重ならないように、右を空けておく。
+                        .padding(.trailing, entry.canHeart ? Self.heartWidth : 0)
+                        .frame(height: WidgetLayout.footer, alignment: .bottom)
+                        .accessibilityHidden(true)
                 }
                 .padding(WidgetLayout.inset)
+                .overlay(alignment: .bottomTrailing) {
+                    if entry.canHeart {
+                        heartButton(for: doodle)
+                    }
+                }
                 .accessibilityElement(children: .contain)
             }
         } else {
@@ -149,14 +171,21 @@ struct DoodleWidgetView: View {
         }
     }
 
-    /// ♡ のボタン。添え書きの段の右に置く。押せる所は記号より広くとる。
+    /// ♡ の記号の幅と、押せる所の左の広がり。
+    private static let heartWidth: CGFloat = 16
+    private static let heartReach: CGFloat = 14
+
+    /// ♡ のボタン。添え書きの段の右に置く。押せる所は、添え書きの段と、その下と右の余白に広げる。
+    /// 絵の枠には重ねない（絵を押すと再生が開くので、押し間違えないように）。
     private func heartButton(for doodle: StoredDoodle) -> some View {
         Button(intent: HeartIntent(doodleID: doodle.id)) {
             Image(systemName: entry.hearted ? "heart.fill" : "heart")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Color(uiColor: InkColor.shu.swatchColor))
                 .widgetAccentable()
-                .frame(width: 28, height: 24, alignment: .bottomTrailing)
+                .frame(width: Self.heartWidth, height: WidgetLayout.footer, alignment: .bottomTrailing)
+                .padding(.leading, Self.heartReach)
+                .padding([.trailing, .bottom], WidgetLayout.inset)
                 .contentShape(.rect)
         }
         .buttonStyle(.plain)

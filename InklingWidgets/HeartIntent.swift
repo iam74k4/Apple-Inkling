@@ -1,5 +1,4 @@
 import AppIntents
-import CloudKit
 import WidgetKit
 
 /// ウィジェットの ♡ ボタン（要件 F-5・T-13）。押すと、出ている相手の一枚に ♡ を付ける（もう付けていれば外す）。
@@ -20,11 +19,14 @@ struct HeartIntent: AppIntent {
 
     func perform() async throws -> some IntentResult {
         let now = Date.now
+        // 出ている一枚は、最新の一枚か、時刻が来た一枚のどちらか（確かめる前は最新の一枚を出していることがある）。
         guard let id = UUID(uuidString: doodleID),
-              let doodle = SharedStore.doodle(at: now), doodle.id == id,
+              let doodle = [SharedStore.loadUpcoming(), SharedStore.loadLatest()]
+                  .compactMap({ $0 })
+                  .first(where: { $0.id == id && !$0.meta.isWaiting(at: now) }),
               let groupID = doodle.meta.groupID,
               let context = SharedStore.loadCloudContext(), let me = context.me,
-              let zone = context.zones.first(where: { $0.groupID == groupID }),
+              let zone = context.zone(for: groupID),
               !doodle.meta.isMine(me: me),
               let store = ReactionStore.standard
         else { return .result() }
@@ -33,35 +35,5 @@ struct HeartIntent: AppIntent {
         let sent = await WidgetCloud.send(reaction, adding: adding, zone: zone)
         ReactionOutbox.put(ReactionChange(reaction: reaction, added: adding, at: now, sent: sent))
         return .result()
-    }
-}
-
-/// ウィジェットから iCloud に返事の記録1つを書く。
-enum WidgetCloud {
-    /// 送れたら true。送れなければ、アプリが次に動いたときに送る。
-    static func send(_ reaction: StoredReaction, adding: Bool, zone: CloudContext.Zone) async -> Bool {
-        guard let identifier = Bundle.main.object(forInfoDictionaryKey: "InklingCloudContainer") as? String,
-              identifier.hasPrefix("iCloud.")
-        else { return false }
-        let container = CKContainer(identifier: identifier)
-        let zoneID = CKRecordZone.ID(zoneName: zone.zoneName, ownerName: zone.ownerName)
-        // 自分が作ったゾーンは自分のデータベース、招かれたゾーンは共有のデータベースにある。
-        let database = zone.ownerName == CKCurrentUserDefaultName ? container.privateCloudDatabase : container.sharedCloudDatabase
-        let recordID = ReactionRecord.recordID(reaction, in: zoneID)
-        do {
-            if adding {
-                let record = CKRecord(recordType: ReactionRecord.type, recordID: recordID)
-                ReactionRecord.fill(record, with: reaction)
-                // 同じ名前の記録がもうあっても、そのまま上書きする（中身は同じ）。
-                let result = try await database.modifyRecords(saving: [record], deleting: [], savePolicy: .allKeys)
-                if case .failure(let error)? = result.saveResults[recordID] { throw error }
-            } else {
-                let result = try await database.modifyRecords(saving: [], deleting: [recordID])
-                if case .failure(let error)? = result.deleteResults[recordID], (error as? CKError)?.code != .unknownItem { throw error }
-            }
-            return true
-        } catch {
-            return false
-        }
     }
 }

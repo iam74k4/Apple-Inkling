@@ -38,6 +38,11 @@ struct HistoryStore: Sendable {
         return (try? DoodleFile.decoder().decode(DoodleFile.self, from: data))?.doodle
     }
 
+    /// その一枚が綴りにあるか（中身は読まない）。
+    func contains(_ id: UUID) -> Bool {
+        FileManager.default.fileExists(atPath: url(for: id).path)
+    }
+
     /// あるグループの一枚を全部消す（解除・抜けたとき。要件 T-18・G-8）。
     func removeAll(groupID: UUID) {
         for doodle in all() where doodle.meta.groupID == groupID {

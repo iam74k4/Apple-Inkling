@@ -273,6 +273,88 @@ struct WidgetFeedTests {
 }
 
 /// 返事の写し（要件 F-5・T-13・T-26）。ウィジェットの ♡ ボタンの操作を重ねて、いま付いているかを決める。
+/// ウィジェットが出す一枚と、描き直す時刻（要件 F-21・T-38）。取り消された朝の手紙は出さない。
+struct WidgetChoiceTests {
+    private func doodle(deliverAt seconds: TimeInterval? = nil) -> StoredDoodle {
+        StoredDoodle(drawing: PKDrawing(), meta: DoodleMeta(id: UUID(), from: "x", fromID: "you", sentAt: Date(timeIntervalSince1970: 100),
+                                                            shape: .small, canvasWidth: 100, canvasHeight: 100, groupID: UUID(),
+                                                            deliverAt: seconds.map(Date.init(timeIntervalSince1970:))))
+    }
+
+    @Test func 時刻が来た一枚はiCloudにあれば出す() {
+        let latest = doodle(), letter = doodle(deliverAt: 1_000)
+        let now = Date(timeIntervalSince1970: 1_001)
+        #expect(WidgetChoice.needsCheck(letter, at: now))
+        #expect(WidgetChoice.doodle(latest: latest, upcoming: letter, presence: .present, at: now)?.id == letter.id)
+    }
+
+    @Test func 取り消された一枚は出さない() {
+        let latest = doodle(), letter = doodle(deliverAt: 1_000)
+        #expect(WidgetChoice.doodle(latest: latest, upcoming: letter, presence: .gone, at: Date(timeIntervalSince1970: 1_001))?.id == latest.id)
+    }
+
+    @Test func 確かめられなければ出す() {
+        let latest = doodle(), letter = doodle(deliverAt: 1_000)
+        #expect(WidgetChoice.doodle(latest: latest, upcoming: letter, presence: .unknown, at: Date(timeIntervalSince1970: 1_001))?.id == letter.id)
+    }
+
+    @Test func 時刻の前の一枚は出さず確かめもしない() {
+        let latest = doodle(), letter = doodle(deliverAt: 1_000)
+        let now = Date(timeIntervalSince1970: 999)
+        #expect(!WidgetChoice.needsCheck(letter, at: now))
+        #expect(WidgetChoice.doodle(latest: latest, upcoming: letter, presence: .present, at: now)?.id == latest.id)
+    }
+
+    @Test func 届く時刻に描き直しを頼む() {
+        let now = Date(timeIntervalSince1970: 1_000)
+        // 1時間より先なら、1時間後。
+        #expect(WidgetChoice.nextReload(after: now, upcoming: doodle(deliverAt: 10_000)) == now.addingTimeInterval(3_600))
+        // 1時間より前なら、届く時刻。
+        #expect(WidgetChoice.nextReload(after: now, upcoming: doodle(deliverAt: 1_600)) == Date(timeIntervalSince1970: 1_600))
+        // 届く一枚が無い・もう過ぎていれば、1時間後。
+        #expect(WidgetChoice.nextReload(after: now, upcoming: nil) == now.addingTimeInterval(3_600))
+        #expect(WidgetChoice.nextReload(after: now, upcoming: doodle(deliverAt: 500)) == now.addingTimeInterval(3_600))
+    }
+
+    @Test func ゾーンの持ち主でデータベースと記録の名前が決まる() {
+        let id = UUID()
+        let mine = CloudContext.Zone(groupID: UUID(), zoneName: "z", ownerName: CKCurrentUserDefaultName)
+        let recordID = DoodleRecordID.make(id, in: mine.zoneID)
+        #expect(recordID == CloudRecords.doodleRecordID(id, in: mine.zoneID))
+        #expect(recordID.recordName == id.uuidString)
+        let context = CloudContext(me: "me", zones: [mine])
+        #expect(context.zone(for: mine.groupID) == mine)
+        #expect(context.zone(for: UUID()) == nil)
+        #expect(context.zone(for: nil) == nil)
+    }
+}
+
+/// ウィジェットの ♡ ボタンの操作を、アプリが写しと iCloud に入れる段取り（要件 T-13・T-26）。
+struct ReactionPlanTests {
+    private func change(added: Bool, sent: Bool) -> ReactionChange {
+        ReactionChange(
+            reaction: StoredReaction(doodleID: UUID(), kind: .heart, fromID: "me", groupID: UUID(), createdAt: .now),
+            added: added, at: .now, sent: sent
+        )
+    }
+
+    @Test func ウィジェットが送れた操作は写しにだけ入れる() {
+        #expect(ReactionPlan.make(for: change(added: true, sent: true), doodleExists: true) == ReactionPlan(keep: true, send: nil))
+        #expect(ReactionPlan.make(for: change(added: false, sent: true), doodleExists: true) == ReactionPlan(keep: false, send: nil))
+    }
+
+    @Test func 送れなかった操作はアプリが送る() {
+        #expect(ReactionPlan.make(for: change(added: true, sent: false), doodleExists: true) == ReactionPlan(keep: true, send: true))
+        #expect(ReactionPlan.make(for: change(added: false, sent: false), doodleExists: true) == ReactionPlan(keep: false, send: false))
+    }
+
+    @Test func 消えた一枚への_ハートは残さずiCloudからも消す() {
+        #expect(ReactionPlan.make(for: change(added: true, sent: true), doodleExists: false) == ReactionPlan(keep: false, send: false))
+        #expect(ReactionPlan.make(for: change(added: true, sent: false), doodleExists: false) == ReactionPlan(keep: false, send: false))
+        #expect(ReactionPlan.make(for: change(added: false, sent: true), doodleExists: false) == ReactionPlan(keep: false, send: nil))
+    }
+}
+
 struct ReactionStoreTests {
     private func store() -> ReactionStore {
         ReactionStore(url: FileManager.default.temporaryDirectory.appending(path: "reactions-\(UUID().uuidString).json"))
