@@ -4,12 +4,22 @@ import SwiftUI
 /// 見出しは出さず、暦と時刻だけを見せる（要件 D-8）。
 struct DeliveryTimeSheet: View {
     @State private var date: Date
+    /// 相手の端末のタイムゾーン（この端末と違うときだけ）。選んだ時刻が相手の土地で何時かを書き添える。
+    let partnerTimeZone: TimeZone?
     var onSend: (Date) -> Void
     @Environment(\.dismiss) private var dismiss
 
-    init(initial: Date, onSend: @escaping (Date) -> Void) {
+    init(initial: Date, partnerTimeZone: TimeZone? = nil, onSend: @escaping (Date) -> Void) {
         _date = State(initialValue: initial)
+        self.partnerTimeZone = partnerTimeZone
         self.onSend = onSend
+    }
+
+    /// 選んだ時刻を、相手の土地の時刻で書く（例：「相手の時刻で 明日 7:00」）。
+    static func partnerTime(_ date: Date, in zone: TimeZone, now: Date) -> String {
+        var calendar = Calendar.current
+        calendar.timeZone = zone
+        return "相手の時刻で \(NoteTime.upcoming(date, relativeTo: now, calendar: calendar))"
     }
 
     private static let earliest: TimeInterval = 60
@@ -27,6 +37,14 @@ struct DeliveryTimeSheet: View {
             .datePickerStyle(.graphical)
             .labelsHidden()
             .padding(.horizontal)
+            .safeAreaInset(edge: .bottom) {
+                if let partnerTimeZone {
+                    Label(Self.partnerTime(date, in: partnerTimeZone, now: now), systemImage: "globe.asia.australia")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .padding(.bottom, 8)
+                }
+            }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

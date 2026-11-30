@@ -9,7 +9,17 @@ final class HistoryModel {
     /// いまウィジェットに出ている一枚。
     private(set) var latestID: UUID?
     private(set) var lastError: String?
+    /// iCloud に送れなかった一枚（長押しで、もう一度送れる）。
+    private(set) var failedIDs: Set<UUID> = []
+    /// まだ開いていない相手の一枚（いま並べているグループの分）。
+    private(set) var newIDs: Set<UUID> = []
+    /// まだ開いていない相手の一枚があるグループ（宛先のメニューに印を出す）。
+    private(set) var groupsWithNew: Set<UUID> = []
     @ObservationIgnored private let store: HistoryStore?
+    @ObservationIgnored private let failedStore: FailedSends?
+    @ObservationIgnored private let seen: SeenDoodles
+    /// 読み込みの作り置き。書き換わったファイルだけを読み直す。
+    @ObservationIgnored private var cache = HistoryCache()
     /// 小さな絵の作り置き。並べ直すたびに作り直さないように、一枚と明暗ごとに覚えておく。
     @ObservationIgnored private var thumbnails: [String: UIImage] = [:]
 
@@ -27,8 +37,10 @@ final class HistoryModel {
     /// 最後に並べ直した時刻。届くのを待っている印は、この時刻で出し分ける（並べ直したときに描き直されるように）。
     private(set) var listedAt: Date = .now
 
-    init(store: HistoryStore? = .standard) {
+    init(store: HistoryStore? = .standard, failedStore: FailedSends? = .standard, seen: SeenDoodles = SeenDoodles()) {
         self.store = store
+        self.failedStore = failedStore
+        self.seen = seen
         reload()
     }
 
@@ -36,7 +48,9 @@ final class HistoryModel {
     func reload(now: Date = .now) {
         let groupID = groupID
         let me = me
-        let inGroup = (store?.all() ?? []).filter { ($0.meta.groupID ?? DoodleGroup.solo.id) == groupID }
+        let all = store.map { cache.doodles(in: $0) } ?? []
+        let visible = all.filter { $0.meta.isVisible(me: me, at: now) }
+        let inGroup = all.filter { ($0.meta.groupID ?? DoodleGroup.solo.id) == groupID }
         listedAt = now
         items = inGroup
             .filter { $0.meta.isVisible(me: me, at: now) }
@@ -46,6 +60,10 @@ final class HistoryModel {
             .compactMap(\.meta.deliverAt)
             .min()
         latestID = SharedStore.doodle(at: now)?.id
+        failedIDs = failedStore?.all() ?? []
+        let unseen = visible.filter { seen.isNew($0, me: me) }
+        newIDs = Set(unseen.filter { ($0.meta.groupID ?? DoodleGroup.solo.id) == groupID }.map(\.id))
+        groupsWithNew = Set(unseen.compactMap(\.meta.groupID))
     }
 
     /// 投函した一枚を綴りに残す。残せなければ投函しない（相手にだけ届いて、自分の綴りに無い、を防ぐ）。
@@ -69,9 +87,23 @@ final class HistoryModel {
             lastError = "もう一度試してください。"
             return false
         }
+        cache.forget(doodle.id)
         items.removeAll { $0.id == doodle.id }
+        failedIDs.remove(doodle.id)
         thumbnails = thumbnails.filter { !$0.key.hasPrefix(doodle.id.uuidString) }
         return true
+    }
+
+    /// 相手の一枚を開いた。新しく届いた印を外す。
+    func markSeen(_ doodle: StoredDoodle) {
+        seen.markSeen(doodle.id)
+        guard newIDs.contains(doodle.id) || groupsWithNew.contains(doodle.meta.groupID ?? DoodleGroup.solo.id) else { return }
+        reload()
+    }
+
+    /// もう一度送り始めた一枚の印を外す（送れたかは、CloudSync の知らせで読み直したときに分かる）。
+    func clearFailed(_ id: UUID) {
+        failedIDs.remove(id)
     }
 
     /// ウィジェットの印を付け直す。

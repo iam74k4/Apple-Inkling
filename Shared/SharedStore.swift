@@ -77,11 +77,16 @@ struct DoodleMeta: Codable, Sendable, Hashable {
         deliverAt = try container.decodeIfPresent(Date.self, forKey: .deliverAt)
     }
 
-    /// VoiceOver で読む文（要件 F-17・S-4）。時刻は届いた時刻。
-    func accessibilityText(relativeTo now: Date) -> String {
+    /// VoiceOver で読む文（要件 F-17・S-4）。時刻は届いた時刻。自分の一枚は「自分の絵」と読む。
+    func accessibilityText(relativeTo now: Date, mine: Bool = false) -> String {
         let time = NoteTime.string(for: arrivesAt, relativeTo: now)
         let words = texts.map(\.text).joined(separator: "、")
-        return words.isEmpty ? "\(from) からの絵、\(time)" : "\(from) からの絵「\(words)」、\(time)"
+        return words.isEmpty ? "\(title(mine: mine))、\(time)" : "\(title(mine: mine))「\(words)」、\(time)"
+    }
+
+    /// 共有のシートや VoiceOver に出す、一枚の呼び名。
+    func title(mine: Bool) -> String {
+        mine ? "自分の絵" : "\(from) からの絵"
     }
 }
 

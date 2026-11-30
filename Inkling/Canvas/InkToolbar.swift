@@ -9,13 +9,15 @@ struct InkToolbar: View {
     @Bindable var model: CanvasModel
     var onText: () -> Void
     var onPost: () -> Void
-    /// 時刻を決めて送る道（要件 F-21）。ふたりのときだけ。送るボタンを長押しすると出る。
+    /// 時刻を決めて送る道（要件 F-21）。ふたりのときだけ。送るボタンの左の時計と、送るボタンの長押しから選べる。
     var schedule: Schedule?
 
     /// 時刻を決めて送る道。
     struct Schedule {
         /// 「朝に届ける」の時刻（相手が決めた朝の時刻を、相手の土地で数えたもの）。
         var morning: Date
+        /// 相手の端末のタイムゾーン（この端末と違うときだけ）。朝の時刻を相手の時刻で書く。
+        var partnerTimeZone: TimeZone?
         var onMorning: () -> Void
         var onPickTime: () -> Void
     }
@@ -42,6 +44,9 @@ struct InkToolbar: View {
                     .padding(.horizontal, 8)
                     .glassEffect(.regular.interactive(), in: .capsule)
 
+                    if let schedule {
+                        scheduleButton(schedule)
+                    }
                     sendButton
                 }
             }
@@ -85,14 +90,45 @@ struct InkToolbar: View {
         }
     }
 
+    /// 届ける時刻を選ぶ時計のボタン（要件 F-21）。長押しを知らなくても見つけられるように、送るボタンの隣に置く。
+    private func scheduleButton(_ schedule: Schedule) -> some View {
+        Menu {
+            scheduleMenu(schedule)
+        } label: {
+            Image(systemName: "clock")
+                .font(.system(size: 18, weight: .medium))
+                .foregroundStyle(model.hasContent ? Color(uiColor: .label) : Color(uiColor: .tertiaryLabel))
+                .frame(width: 30, height: 30)
+        }
+        .menuStyle(.button)
+        .buttonStyle(.glass)
+        .buttonBorderShape(.circle)
+        .controlSize(.large)
+        .disabled(!model.hasContent)
+        .accessibilityLabel("届ける時刻を選ぶ")
+        .accessibilityShowsLargeContentViewer {
+            Label("届ける時刻を選ぶ", systemImage: "clock")
+        }
+    }
+
     @ViewBuilder
     private func scheduleMenu(_ schedule: Schedule) -> some View {
         Button(action: schedule.onMorning) {
             Text("朝に届ける")
-            Text(NoteTime.upcoming(schedule.morning, relativeTo: .now))
+            Text(Self.morningText(schedule))
             Image(systemName: "sunrise")
         }
         Button("時刻を決める", systemImage: "clock", action: schedule.onPickTime)
+    }
+
+    /// 「朝に届ける」の時刻。相手の土地の時刻が違うときは、相手の時刻で書く（相手が決めた朝の時刻のまま見えるように）。
+    static func morningText(_ schedule: Schedule, now: Date = .now) -> String {
+        guard let zone = schedule.partnerTimeZone else {
+            return NoteTime.upcoming(schedule.morning, relativeTo: now)
+        }
+        var calendar = Calendar.current
+        calendar.timeZone = zone
+        return "相手の時刻で \(NoteTime.upcoming(schedule.morning, relativeTo: now, calendar: calendar))"
     }
 
     private func colorButton(_ ink: InkColor) -> some View {

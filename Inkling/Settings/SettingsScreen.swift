@@ -7,6 +7,8 @@ struct SettingsScreen: View {
     @Environment(AppModel.self) private var app
     @State private var hideWhenLocked = SharedStore.settings().hideWhenLocked
     @State private var confirmingDeleteAll = false
+    /// まとめて消している間。押せなくして、くるくるを出す。
+    @State private var deleting = false
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -72,12 +74,23 @@ struct SettingsScreen: View {
                 }
                 #endif
             }
+            .disabled(deleting)
+            .overlay {
+                if deleting {
+                    ProgressView()
+                        .controlSize(.large)
+                        .accessibilityLabel("消しています")
+                }
+            }
             .onDisappear { app.pushProfile() }
             .confirmationDialog("自分の絵をすべて消しますか？", isPresented: $confirmingDeleteAll, titleVisibility: .visible) {
                 Button("すべて消す", role: .destructive) {
+                    deleting = true
                     Task {
                         await CloudSync.shared.deleteAllMine()
                         await app.reload()
+                        deleting = false
+                        UIAccessibility.post(notification: .announcement, argument: "消しました")
                     }
                 }
                 Button("やめる", role: .cancel) {}

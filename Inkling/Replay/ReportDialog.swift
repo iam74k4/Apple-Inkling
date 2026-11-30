@@ -15,9 +15,21 @@ private struct ReportDialog: ViewModifier {
     /// 通報の結果の知らせ。
     @State private var result: String?
     @State private var leftAfterReport = false
+    /// 送っている間（画像を iCloud に送るので数秒かかる）。押せなくして、くるくるを出す。
+    @State private var sending = false
 
     func body(content: Content) -> some View {
         content
+            .disabled(sending)
+            .overlay {
+                if sending {
+                    ProgressView()
+                        .controlSize(.large)
+                        .padding(24)
+                        .background(.regularMaterial, in: .rect(cornerRadius: 16))
+                        .accessibilityLabel("通報しています")
+                }
+            }
             .confirmationDialog(
                 "この絵を通報しますか？",
                 isPresented: Binding(get: { doodle != nil }, set: { if !$0 { doodle = nil } }),
@@ -46,7 +58,9 @@ private struct ReportDialog: ViewModifier {
             result = "通報できませんでした。もう一度試してください。"
             return
         }
+        sending = true
         Task {
+            defer { sending = false }
             do {
                 try await CloudSync.shared.report(doodle, image: data)
             } catch {

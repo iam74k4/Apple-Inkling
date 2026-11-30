@@ -28,6 +28,9 @@ final class CanvasModel: NSObject, PKCanvasViewDelegate {
     private(set) var canUndo = false
     private(set) var lastError: String?
     @ObservationIgnored private var draftTask: Task<Void, Never>?
+    /// 見え方の見本の絵の作り置き。紙が変わるまで（revision が同じ間）は、描き直さずに使う。
+    @ObservationIgnored private var previewCache: [String: UIImage] = [:]
+    @ObservationIgnored private var previewCacheRevision = -1
 
     // MARK: 取り消し
     /// 線・文字・紙の形をまとめた、ある時点の紙。「ひとつ戻す」はこれを1つ前に戻す。
@@ -59,6 +62,18 @@ final class CanvasModel: NSObject, PKCanvasViewDelegate {
         refreshMeasuredSizes()
         shape = PaperShape.preferred(for: measuredSizes.keys) ?? .small
         restoreDraft()
+    }
+
+    /// 見え方の見本の絵。画面を描き直すたびに全部の線を描き出さないように、紙が変わるまで覚えておく（要件 D-2）。
+    func previewImage(key: String, make: () -> UIImage) -> UIImage {
+        if previewCacheRevision != revision {
+            previewCache = [:]
+            previewCacheRevision = revision
+        }
+        if let cached = previewCache[key] { return cached }
+        let image = make()
+        previewCache[key] = image
+        return image
     }
 
     func refreshMeasuredSizes() {
@@ -119,6 +134,17 @@ final class CanvasModel: NSObject, PKCanvasViewDelegate {
         history.append(Snapshot(drawing: drawing ?? canvas.drawing, texts: texts, shape: shape))
         if history.count > Self.historyLimit { history.removeFirst() }
         canUndo = true
+    }
+
+    /// 紙を白に戻す。「ひとつ戻す」で元に戻せるので、確かめは出さない。
+    func clearPaper() {
+        guard hasContent else { return }
+        recordForUndo()
+        lastDrawing = PKDrawing()
+        canvas.drawing = PKDrawing()
+        texts = []
+        hasStrokes = false
+        saveDraftSoon()
     }
 
     private func resetPaper() {
@@ -209,6 +235,12 @@ final class CanvasModel: NSObject, PKCanvasViewDelegate {
         // 紙の外にしかない線は送らない（紙の形を変えた後に、見えないまま届くのを防ぐ）。
         var drawing = canvas.drawing
         drawing.strokes.removeAll { !$0.renderBounds.intersects(paper) }
+        // ふたりの一枚は iCloud の記録に入るので、大きさの上限を超えたら送らない（要件 T-4）。
+        // 送ってから届かないより、紙に残したまま理由を出すほうが分かりやすい。
+        if group.kind != .solo, !DoodleLimits.fits(drawingBytes: drawing.dataRepresentation().count) {
+            lastError = "絵が大きすぎて送れません。線を少し減らしてください。"
+            return nil
+        }
         let placed = texts.map { item in
             var item = item
             item.center = TextItem.clampedCenter(item.center, for: item, in: canvasSize)

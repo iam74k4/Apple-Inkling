@@ -229,18 +229,25 @@ struct WidgetFeedTests {
 
     @Test func 相手がいれば相手の最新の一枚() {
         let group = couple(paired: true)
+        let solo = doodle(group: DoodleGroup.solo.id, fromID: nil, at: 50)
         let older = doodle(group: group.id, fromID: "you", at: 100)
         let newer = doodle(group: group.id, fromID: "you", at: 200)
         let mine = doodle(group: group.id, fromID: "me", at: 300)
-        let solo = doodle(group: DoodleGroup.solo.id, fromID: nil, at: 400)
         #expect(WidgetFeed.pick(from: [older, mine, newer, solo], groups: [group], me: "me")?.id == newer.id)
     }
 
-    @Test func 相手がまだ送っていなければ空() {
+    @Test func ふたりでも自分へ送った新しい一枚を出す() {
         let group = couple(paired: true)
+        let partner = doodle(group: group.id, fromID: "you", at: 200)
         let mine = doodle(group: group.id, fromID: "me", at: 300)
         let solo = doodle(group: DoodleGroup.solo.id, fromID: nil, at: 400)
-        #expect(WidgetFeed.pick(from: [mine, solo], groups: [group], me: "me") == nil)
+        #expect(WidgetFeed.pick(from: [partner, mine, solo], groups: [group], me: "me")?.id == solo.id)
+    }
+
+    @Test func 相手からも自分へも無ければ空() {
+        let group = couple(paired: true)
+        let mine = doodle(group: group.id, fromID: "me", at: 300)
+        #expect(WidgetFeed.pick(from: [mine], groups: [group], me: "me") == nil)
     }
 
     @Test func 相手がいなければひとり使いの一枚() {

@@ -109,7 +109,10 @@ enum WidgetPlacement: String, Codable, CaseIterable, Identifiable, Sendable {
     /// 絵が入る枠の寸法から、ウィジェットの外寸に戻す（見本の形を本物に合わせる）。
     func outerSize(forContent content: CGSize) -> CGSize {
         if isLockScreen {
-            return CGSize(width: content.width + WidgetLayout.accessoryInset * 2, height: content.height + WidgetLayout.accessoryInset * 2)
+            return CGSize(
+                width: content.width + WidgetLayout.accessoryInset * 2,
+                height: content.height + WidgetLayout.accessoryInset * 2 + WidgetLayout.accessoryFooter
+            )
         }
         return CGSize(width: content.width + WidgetLayout.inset * 2, height: content.height + WidgetLayout.inset * 2 + WidgetLayout.footer)
     }
@@ -132,13 +135,15 @@ enum WidgetLayout {
     static let footer: CGFloat = 14
     /// ロック画面の長方形の余白。
     static let accessoryInset: CGFloat = 2
+    /// ロック画面の長方形の、下の添え書き（送り主と時刻）の高さ（要件 D-4）。
+    static let accessoryFooter: CGFloat = 12
 
     /// ウィジェットの寸法から、絵が入る枠の寸法を出す。
     static func contentSize(for displaySize: CGSize, accessory: Bool) -> CGSize {
         if accessory {
             return CGSize(
                 width: max(displaySize.width - accessoryInset * 2, 1),
-                height: max(displaySize.height - accessoryInset * 2, 1)
+                height: max(displaySize.height - accessoryInset * 2 - accessoryFooter, 1)
             )
         }
         return CGSize(

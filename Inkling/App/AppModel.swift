@@ -106,7 +106,9 @@ final class AppModel {
         me = snapshot.me
         groups = snapshot.groups
         reactions = withPending(ReactionStore.standard?.all() ?? [])
-        notice = snapshot.notice ?? snapshot.lastError
+        // 知らせと、うまくいかなかった理由の両方があれば、両方を出す（片方だけ出して、もう片方を消さないように）。
+        let messages = [snapshot.notice, snapshot.lastError].compactMap { $0 }
+        notice = messages.isEmpty ? nil : messages.joined(separator: "\n")
         if cloudGroup(id: selectedGroupID)?.isPaired != true {
             // 相手が初めて参加したら、宛先をふたりに切り替える。
             if let newlyPaired = groups.first(where: { $0.isPaired && !wasPaired.contains($0.id) }) {
@@ -122,8 +124,43 @@ final class AppModel {
         Task { await CloudSync.shared.clearNotice() }
     }
 
+    // MARK: 名前
+
+    /// 前に相手へ渡した自分の名前（自分の Device の記録から分かったもの）。
+    var knownName: String? {
+        guard let me else { return nil }
+        return groups
+            .flatMap(\.members)
+            .filter { $0.id == me && !$0.name.isEmpty }
+            .max { $0.updatedAt < $1.updatedAt }?
+            .name
+    }
+
+    /// ふたりの一枚に載せる送り主の名前。空にしていたら、前に相手へ渡した名前を使う
+    /// （相手の画面に「自分」と出ないように）。
+    var senderName: String {
+        Self.senderName(typed: displayName, known: knownName)
+    }
+
+    nonisolated static func senderName(typed: String, known: String?) -> String {
+        let trimmed = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        return known ?? ""
+    }
+
+    /// ふたりで使っている間は、名前を空にできない（相手の画面に名前が出なくなるため）。
+    /// 空のまま画面を閉じたら、前に相手へ渡した名前に戻す。
+    private func restoreNameIfEmpty() {
+        guard displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              groups.contains(where: \.isPaired),
+              let knownName
+        else { return }
+        displayName = knownName
+    }
+
     /// 名前と、自分のウィジェットの寸法を相手に渡す（要件 T-30）。
     func pushProfile() {
+        restoreNameIfEmpty()
         let profile = makeProfile()
         Task { await CloudSync.shared.updateProfile(profile) }
     }
@@ -194,6 +231,15 @@ final class AppModel {
     func partnerMorning(after now: Date = .now) -> Date? {
         guard let group = currentCloudGroup, group.isPaired else { return nil }
         return group.partnerMorning(me: me, after: now)
+    }
+
+    /// 相手の端末のタイムゾーン。この端末と同じ、またはまだ分からなければ nil（相手の時刻を書き添えるかを決める）。
+    func partnerTimeZone(at date: Date = .now) -> TimeZone? {
+        guard let identifier = currentCloudGroup?.partner(me: me)?.timeZone,
+              let zone = TimeZone(identifier: identifier),
+              zone.secondsFromGMT(for: date) != TimeZone.current.secondsFromGMT(for: date)
+        else { return nil }
+        return zone
     }
 
     func refreshWidget() {
