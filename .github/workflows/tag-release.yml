@@ -1,0 +1,324 @@
+name: tag-release
+
+# 配信が始まった版に、タグと GitHub Release で印を付ける。
+#
+# 定期的に App Store Connect を見て、配信中（READY_FOR_SALE / READY_FOR_DISTRIBUTION）の版に
+# まだタグが無ければ打つ。審査の所要時間は読めないので、「終わったら人が実行する」ではなく
+# 「終わったのを見つけたら勝手に打つ」形にする。
+# タグはあるのに GitHub Release が無い（前回の実行が途中で落ちた）ときは、Release だけを作る。
+#
+# 見るのは main のバージョンではなく、App Store Connect で配信中の版。前の版の審査中に
+# 版を上げて main へマージしても、前の版が配信されればその版に印が付く（main のバージョンだけを
+# 見ていると、前の版のタグと Release がいつまでも作られない）。
+#
+# タグは main の HEAD ではなく、配信されたビルドを作ったコミットに打つ。審査中に版を上げずに
+# main へ入れた変更（ドキュメントの修正など）は、配信されたビルドには入っていないため。
+# コミットは、配信中の版に紐づくビルド番号から release.yml の実行を逆算して求める
+# （ビルド番号 = BUILD_NUMBER_OFFSET + 実行番号 × 100 + 再実行の回数。release.yml の
+# 「アーカイブを作る」）。逆算できないとき（手元から送ったビルド、BUILD_NUMBER_OFFSET を
+# 変えた後など）は止まるので、手動実行の sha でコミットを指定する。
+#
+# release.yml の testflight（develop へのマージのたびに、TestFlight の社内テスト専用で送る）の実行も、同じ実行番号の
+# 系列でビルド番号を付ける。それでも逆算に testflight の実行が紛れることはない。ここで逆算するのは App Store Connect で
+# 配信中の版（--live）か、指定した版（force）に紐づいたビルドの番号だけで、社内テスト専用のビルドは版に紐づけられない
+# （審査に出せない）ため。実行番号は mode によらず 1 つの実行に 1 つなので、番号から引いた実行は、配信されたビルドを
+# 作った実行そのものになる。紛れないことを保っているのは、この Apple 側の決まり（社内テスト専用のビルドは版に紐づかない）
+# だけ。下の確かめは当てにできない。「main の履歴にあるか」は、testflight で送った develop のコミットも develop を main へ
+# マージした後は main の履歴に入るので通ってしまう。「版が合うか」も、同じ版を develop で試してから main へ入れるのが
+# ふつうなので、ずれても合ってしまうことが多い。
+#
+# アップロードの時点でタグを打たないのは、リジェクトされた場合に「タグはあるのに
+# 世に出ていない」版を残さないため。release.yml はタグの有無で「配信済みか」を
+# 判定しているので、先に打つとリジェクト後の出し直しもスキップされてしまう。
+#
+# ジョブを 2 つに分けている。
+#   check … App Store Connect の鍵（Environment release）で配信状況を調べ、打つ版とコミットを
+#           決める。書き込みの権限は持たない
+#   tag   … タグと GitHub Release を作る。contents: write を持つ代わりに、鍵も Environment も
+#           持たず、pip も実行しない
+# 鍵と書き込みの権限を同じジョブに置くと、そのジョブで動く依存の 1 つが乗っ取られただけで、
+# Admin 権限の鍵とリポジトリへの書き込みの両方を一度に取られるため。
+#
+# 注意: cron はこのリポジトリの既定ブランチ（develop）にあるファイルで動く。既定を develop にしているのは、
+# release.yml の手動実行（mode=export など）に、既定ブランチにワークフローがあることが要るため
+# （docs/release-flow.md の「既定のブランチ」）。動く定義は develop のものだが、判定に読むのは常に main の中身
+# （下の checkout の ref: main）。main にまだリリースの中身が無い（初めてのリリースの前）ときは何もしない。
+
+on:
+  schedule:
+    # 3 時間おき。審査の結果は分単位で追う必要が無い。
+    # 分をずらしているのは、毎時 0 分に集まる混雑を避けるため。
+    - cron: "17 */3 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "App Store の配信状況を見ずに、main のバージョンのタグを打つ"
+        type: boolean
+        default: false
+      sha:
+        description: "タグを打つコミット（空なら、配信されたビルドのビルド番号から release.yml の実行を逆算して決める）"
+        type: string
+        default: ""
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+# 既定では何も許さず、ジョブごとに要るものだけを足す。
+permissions: {}
+
+env:
+  ASC_BUNDLE_ID: com.iam74k4.Inkling
+
+jobs:
+  check:
+    # Xcode は要らない（API を叩くだけ）。版は固定して、イメージの更新で
+    # 挙動が変わらないようにする。
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # 配信状況の確認に release.yml と同じ API キーを使う。
+    #
+    # 注意: この Environment に「Required reviewers」を付けると、3 時間おきの
+    # cron が毎回この承認待ちで止まる（多くは何もせず終わる実行なので、承認の
+    # 通知だけが溜まる）。鍵の保護は Required reviewers ではなく、配備ブランチを
+    # main と develop（どちらも Ruleset で直接 push できず、PR と build が必須）に限る設定で行う。
+    environment: release
+    permissions:
+      # checkout、タグと GitHub Release の有無の確認
+      contents: read
+      # release.yml の実行を引く（ビルド番号 → コミット）
+      actions: read
+    outputs:
+      todo: ${{ steps.plan.outputs.todo }}
+      version: ${{ steps.plan.outputs.version }}
+      tagged: ${{ steps.plan.outputs.tagged }}
+      sha: ${{ steps.plan.outputs.sha }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # 見るのは常に main の中身。手動実行を別のブランチから掛けても
+          # 判定がぶれないよう明示する。タグを打つコミットが main の履歴にあるかも、ここで確かめる。
+          ref: main
+          fetch-depth: 0
+          # このジョブは push しない。トークンを .git/config に残さない。
+          persist-credentials: false
+
+      - name: main のバージョンが済んでいるか調べる
+        id: main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # 初めてのリリースの前は、main に scripts も Config も無い（最初のコミットだけ）。
+          # 配信された版もタグを打つものも無いので、何もせずに終える（3 時間おきの cron が毎回落ちないように）。
+          if [ ! -f scripts/check-version.sh ] || [ ! -f Config/Base.xcconfig ]; then
+            echo "done=true" >> "$GITHUB_OUTPUT"
+            echo "main にまだリリースの中身がありません（初めてのリリースの前）。何もしません。"
+            exit 0
+          fi
+          # ubuntu には PlistBuddy も xcodebuild も無いので、Config/Base.xcconfig を
+          # sed / grep で読む。読み方は scripts/check-version.sh（POSIX sh）の 1 か所に
+          # 寄せていて、build.yml / release.yml と同じ値になる。
+          VERSION=$(./scripts/check-version.sh --print)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          # 「済み」はタグではなく GitHub Release の有無で決める。タグの push の後で
+          # gh release create が落ちる（API の一時的なエラーなど）と、タグだけが残る。タグの有無で
+          # 決めると、以降の実行がすべて「済み」で終わり、Release がいつまでも作られない。
+          # main の版が済んでいれば、それより前の版も済んでいる（配信は版の順にしか進まない）。
+          if gh release view "v$VERSION" >/dev/null 2>&1; then
+            echo "done=true" >> "$GITHUB_OUTPUT"
+            echo "v${VERSION} のタグと GitHub Release は既にあります。何もしません。"
+          elif git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
+            # タグは配信を確かめてから打っている（または force で人が打たせた）ので、
+            # 配信状況は見直さずに Release だけを作る。
+            echo "done=false" >> "$GITHUB_OUTPUT"
+            echo "tagged=true" >> "$GITHUB_OUTPUT"
+            echo "v${VERSION} のタグはありますが、GitHub Release がありません。Release だけを作ります。"
+          else
+            echo "done=false" >> "$GITHUB_OUTPUT"
+            echo "tagged=false" >> "$GITHUB_OUTPUT"
+            echo "v${VERSION} のタグがまだありません。配信状況を確認します。"
+          fi
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        if: steps.main.outputs.done != 'true' && steps.main.outputs.tagged != 'true'
+        with:
+          python-version: "3.12"
+
+      # 版とハッシュで固定した依存だけを入れる（scripts/requirements.in）。Admin 権限の鍵を
+      # 持つジョブで、PyPI のその日の最新をそのまま実行しないため。ソースからのビルド
+      # （setup.py などを実行する）も許さない。
+      - name: 依存を入れる
+        if: steps.main.outputs.done != 'true' && steps.main.outputs.tagged != 'true'
+        run: |
+          python3 -m pip install --quiet --require-hashes --only-binary=:all: -r scripts/requirements.txt
+
+      # 前のステップの出力や入力は、run の中に式で直接埋め込まず env を通して渡す。
+      # 埋め込むとシェルの文として解釈され、値によってはコマンドとして実行されうるため。
+      - name: 打つ版とコミットを決める
+        id: plan
+        if: steps.main.outputs.done != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASC_API_KEY_ID: ${{ secrets.ASC_API_KEY_ID }}
+          ASC_API_ISSUER_ID: ${{ secrets.ASC_API_ISSUER_ID }}
+          ASC_API_KEY_P8: ${{ secrets.ASC_API_KEY_P8 }}
+          MAIN_VERSION: ${{ steps.main.outputs.version }}
+          MAIN_TAGGED: ${{ steps.main.outputs.tagged }}
+          FORCE: ${{ inputs.force || false }}
+          INPUT_SHA: ${{ inputs.sha || '' }}
+          BUILD_NUMBER_OFFSET: ${{ vars.BUILD_NUMBER_OFFSET || '0' }}
+        run: |
+          set -o pipefail
+          out() { echo "$1" >> "$GITHUB_OUTPUT"; }
+          fail() { echo "::error::$1"; exit 1; }
+          has_release() { gh release view "v$1" >/dev/null 2>&1; }
+          has_tag() { git rev-parse -q --verify "refs/tags/v$1" >/dev/null; }
+          field() { printf '%s\n' "$INFO" | sed -n "s/^$1=//p"; }
+
+          if [ "$MAIN_TAGGED" = true ]; then
+            out todo=true; out tagged=true; out version="$MAIN_VERSION"
+            exit 0
+          fi
+
+          INFO=
+          if [ "$FORCE" = true ]; then
+            VERSION=$MAIN_VERSION
+            echo "force: 配信状況を見ずに v${VERSION} のタグを打ちます。"
+            if [ -z "$INPUT_SHA" ]; then
+              # コミットはやはり、その版に紐づいたビルドから逆算する。
+              set +e
+              INFO=$(python3 scripts/asc.py version-info --version "$VERSION")
+              CODE=$?
+              set -e
+              [ "$CODE" -eq 0 ] || fail "v${VERSION} に紐づいたビルドを App Store Connect から取れませんでした。手動実行の sha でタグを打つコミットを指定してください。"
+            fi
+          else
+            # 配信中の版が無ければ終了コード 2。初回の配信前（提出前・審査待ちを含む）は
+            # 失敗ではないので、ここでは落とさない。
+            set +e
+            INFO=$(python3 scripts/asc.py version-info --live)
+            CODE=$?
+            set -e
+            if [ "$CODE" -eq 2 ]; then
+              out todo=false
+              echo "配信中の版はまだありません。次の実行でまた見ます。"
+              exit 0
+            fi
+            [ "$CODE" -eq 0 ] || exit "$CODE"
+            VERSION=$(field version)
+            echo "App Store Connect で配信中: v${VERSION}（$(field state)）"
+            if [ "$VERSION" != "$MAIN_VERSION" ]; then
+              echo "main の v${MAIN_VERSION} はまだ配信前です。配信中の v${VERSION} に印が付いているかを見ます。"
+            fi
+            if has_release "$VERSION"; then
+              out todo=false
+              echo "v${VERSION} のタグと GitHub Release は既にあります。何もしません。"
+              exit 0
+            fi
+            if has_tag "$VERSION"; then
+              out todo=true; out tagged=true; out version="$VERSION"
+              echo "v${VERSION} のタグはありますが、GitHub Release がありません。Release だけを作ります。"
+              exit 0
+            fi
+          fi
+
+          if [ -n "$INPUT_SHA" ]; then
+            # 「-」で始まる値などを git のオプションとして読ませないよう、形を確かめてから渡す。
+            printf '%s\n' "$INPUT_SHA" | grep -Eq '^[0-9a-fA-F]{7,40}$' || fail "sha「${INPUT_SHA}」はコミットの SHA（16 進 7〜40 桁）にしてください。"
+            SHA=$(git rev-parse --verify -q "${INPUT_SHA}^{commit}") || fail "コミット ${INPUT_SHA} が見つかりません。"
+            echo "指定されたコミット ${SHA} に打ちます。"
+          else
+            BUILD=$(field build)
+            case "$BUILD" in
+              '') fail "v${VERSION} の版にビルドが紐づいていません。手動実行の sha でタグを打つコミットを指定してください。" ;;
+              *[!0-9]* | 0*) fail "ビルド番号 ${BUILD} は release.yml が付ける形（先頭が 0 でない整数）ではありません（手元から送ったビルドなど）。手動実行の sha でタグを打つコミットを指定してください。" ;;
+            esac
+            case "$BUILD_NUMBER_OFFSET" in
+              '' | *[!0-9]* | 0?*) fail "リポジトリ変数 BUILD_NUMBER_OFFSET は 0 以上の整数（先頭に 0 を付けない）にしてください（いま: ${BUILD_NUMBER_OFFSET}）。" ;;
+            esac
+            # release.yml の「BUILD_NUMBER_OFFSET + 実行番号 × 100 + 再実行の回数」を逆にたどる。
+            N=$(( BUILD - BUILD_NUMBER_OFFSET ))
+            RUN=$(( N / 100 ))
+            ATTEMPT=$(( N % 100 ))
+            if [ "$N" -le 0 ] || [ "$RUN" -lt 1 ] || [ "$ATTEMPT" -lt 1 ]; then
+              fail "ビルド番号 ${BUILD}（BUILD_NUMBER_OFFSET=${BUILD_NUMBER_OFFSET}）から release.yml の実行を逆算できません。手動実行の sha でタグを打つコミットを指定してください。"
+            fi
+            SHAS=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?per_page=100" \
+              --jq ".workflow_runs[] | select(.run_number == $RUN) | .head_sha")
+            SHA=$(printf '%s\n' "$SHAS" | sed -n 1p)
+            [ -n "$SHA" ] || fail "ビルド番号 ${BUILD} に当たる release.yml の実行 #${RUN} が見つかりません。手動実行の sha でタグを打つコミットを指定してください。"
+            echo "ビルド ${BUILD} は release.yml の実行 #${RUN}（${ATTEMPT} 回目）のもの。コミット ${SHA} に打ちます。"
+          fi
+
+          # 打つ前に確かめる。main の履歴にあること（配信されるのは main から作ったビルドだけ）と、
+          # そのコミットの版がタグの版と同じこと。逆算がずれていれば（BUILD_NUMBER_OFFSET を
+          # 変えた後など）、たいていここで版が合わずに止まる。
+          printf '%s\n' "$SHA" | grep -Eq '^[0-9a-f]{40}$' || fail "コミット「${SHA}」の形が SHA ではありません。"
+          git merge-base --is-ancestor "$SHA" HEAD || fail "コミット ${SHA} は main の履歴にありません。"
+          git show "$SHA:Config/Base.xcconfig" > "$RUNNER_TEMP/Base.xcconfig"
+          GOT=$(./scripts/check-version.sh --print --xcconfig "$RUNNER_TEMP/Base.xcconfig")
+          if [ "$GOT" != "$VERSION" ]; then
+            fail "コミット ${SHA} の版は ${GOT} で、v${VERSION} と合いません。BUILD_NUMBER_OFFSET を変えた後の実行、手元から送ったビルド、App Store Connect の版番号を MARKETING_VERSION に揃えずに提出した、のどれかが考えられます。確かめたうえで、手動実行の sha でタグを打つコミットを指定してください。"
+          fi
+
+          out todo=true; out tagged=false; out version="$VERSION"; out sha="$SHA"
+
+  tag:
+    needs: check
+    if: needs.check.outputs.todo == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # タグの push と GitHub Release の作成だけに使う。App Store Connect の鍵（Environment）は
+    # 持たせず、外から取ってきたものも実行しない。
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: タグと GitHub Release を作る
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+          SHA: ${{ needs.check.outputs.sha }}
+        run: |
+          # check ジョブの出力には App Store Connect から来た値が入る。形を確かめてから使う。
+          if ! printf '%s\n' "$VERSION" | grep -Eq '^[0-9]+(\.[0-9]+){0,2}$'; then
+            echo "::error::版「${VERSION}」が X.Y.Z の形ではありません。"
+            exit 1
+          fi
+          TAG="v$VERSION"
+
+          # 前回の実行がタグの push の後（Release の作成）で落ちていたら、タグはもうある。
+          # 打ち直さずに、Release だけを作る。
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "${TAG} のタグは既にあります。GitHub Release だけを作ります。"
+          else
+            if ! printf '%s\n' "$SHA" | grep -Eq '^[0-9a-f]{40}$' || ! git merge-base --is-ancestor "$SHA" HEAD; then
+              echo "::error::タグを打つコミット「${SHA}」が main の履歴にありません。"
+              exit 1
+            fi
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$TAG" "$SHA" -m "Inkling $TAG"
+            git push origin "refs/tags/$TAG"
+            echo "${TAG} を ${SHA} に打ちました。"
+          fi
+
+          # CHANGELOG の該当節をそのままリリースノートにする。読むのはタグのコミットの
+          # CHANGELOG（main の HEAD は次の版の内容に進んでいることがある）。GitHub は
+          # Markdown を表示できるので、App Store 向けの --plain は付けない。
+          git show "$TAG:CHANGELOG.md" > "$RUNNER_TEMP/CHANGELOG.md"
+          ./scripts/changelog-section.sh "$VERSION" "$RUNNER_TEMP/CHANGELOG.md" > "$RUNNER_TEMP/notes.md"
+          if [ ! -s "$RUNNER_TEMP/notes.md" ]; then
+            echo "::warning::CHANGELOG.md に [$VERSION] の節が見つかりません。ノート無しで作ります。"
+          fi
+
+          # --verify-tag: リモートにタグが無ければ作らずに止める。gh が別のコミットに
+          # 軽量タグを作ってしまうのを防ぐため。
+          gh release create "$TAG" --verify-tag --title "Inkling $TAG" --notes-file "$RUNNER_TEMP/notes.md"
+          echo "作成: $TAG"

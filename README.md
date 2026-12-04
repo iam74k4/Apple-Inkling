@@ -4,20 +4,24 @@
 
 - 要件（デザイン・機能・技術）: [docs/requirements.md](docs/requirements.md)
 - 実機で確かめること（テストの観点）: [docs/device-test.md](docs/device-test.md)
+- TestFlight と App Store への出し方（CI/CD）: [docs/release-flow.md](docs/release-flow.md)
 - 今の段階: 試作 M0（自分の端末だけで動かす）・M1（ウィジェットのプッシュの試し打ち）・M2 の一歩目（iCloud の共有で、ふたりで送り合う）
 
 ## ブランチ
 
-- `develop`：開発のブランチ（GitHub の既定のブランチ）。作業はここから `feat/…`・`fix/…` を切り、PR で `develop` に入れる
-- `main`：正式に出すときだけのブランチ。App Store に出す版を `develop` から PR で入れる。ふだんの作業では触らない
+- `develop`：開発のブランチ（GitHub の既定のブランチ）。作業はここから `feat/…`・`fix/…` を切り、PR で `develop` に入れる（squash）。**マージすると TestFlight に届く**
+- `main`：正式に出すときだけのブランチ。App Store に出す版を `develop` から PR で入れる（merge commit）。**マージすると App Store の審査に出る**。ふだんの作業では触らない
+
+流れと一度だけの準備は [docs/release-flow.md](docs/release-flow.md)。
 
 ## 作り方
 
 XcodeGen で Xcode のプロジェクトを作る。`Inkling.xcodeproj` は生成物なのでコミットしない。
 
 ```sh
-xcodegen generate
-open Inkling.xcodeproj
+make open      # xcodegen generate して Xcode で開く
+make test      # アプリのテストをシミュレータで動かす
+make ci        # CI（build）と同じ確認（ビルド・テスト・版・提出用のアーカイブ）
 ```
 
 - iOS 26 から。Xcode 27 で作っている

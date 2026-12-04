@@ -1,0 +1,37 @@
+version: 2
+
+# GitHub Actions と、scripts/asc.py の Python の依存（scripts/requirements.txt）の
+# バージョン更新を見る。アプリに外部の依存（Swift のパッケージ）は今のところ無い
+# （できたら package-ecosystem: "swift" を足す）。Apple-SaifuLog と同じ設定。
+#
+# actions/checkout などは Node の実行環境が非推奨になるたびにメジャー版が上がり、
+# 放っておくと警告のあと突然動かなくなる。気づいた人が手で上げるより、PR で知らせてもらう。
+# actions はコミットの SHA で固定し、版をコメントに残している（uses: …@<SHA> # v7.0.1）。
+# Dependabot は SHA とコメントを組で書き換える。
+#
+# requirements.txt は pip-compile で版とハッシュまで固定した生成物（scripts/requirements.in）。
+# Dependabot は pip-compile の形を読み、ハッシュごと作り直した PR を立てる。
+#
+# ワークフローの env で固定している Xcode（DEVELOPER_DIR）と XcodeGen（XCODEGEN_VERSION）は
+# ここでは追えない。上げるときは手で、build.yml と release.yml を一緒に直す。
+#
+# PR の宛先は develop。既定のままだと main へ直接 PR が立ち、develop を経由する
+# ブランチ運用と食い違う（main へのマージは App Store への提出の合図になる）。
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    target-branch: "develop"
+    schedule:
+      interval: "monthly"
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "chore"
+
+  - package-ecosystem: "pip"
+    directory: "/scripts"
+    target-branch: "develop"
+    schedule:
+      interval: "monthly"
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "chore"

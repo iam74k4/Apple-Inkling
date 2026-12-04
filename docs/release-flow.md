@@ -1,0 +1,381 @@
+# リリースフロー
+
+`develop` へマージすると TestFlight へ、`main` へマージすると App Store の審査へ、自動で進む（要件 S-7）。
+アーカイブ、署名、App Store Connect へのアップロード、審査への提出、配信後のタグ打ちまで、人が押すボタンは無い。
+
+形は Apple-SaifuLog（`docs/release-flow.md`）に揃えている。ワークフロー・`make` のターゲット・Secrets の名前・
+ビルド番号の決め方は同じ。違うのは次の 3 つ。
+
+- develop のビルドを TestFlight に送るのを、手動の `mode=testflight` ではなく、**develop へのマージ（push）で自動**にした
+- Inkling には診断画面・String Catalog の照合・UI テスト・コアのパッケージが無いので、その段を持たない
+- シミュレータ向けのビルドとテストは、署名なしではなく**その場の署名（ad-hoc）**で作る（`Makefile` の `SIM_SIGNING`。
+  署名なしだと iCloud のエンタイトルメントが入らず、起動して `CKContainer` を開いたところで落ちる）
+
+> **現状:** 仕組みは用意してあるが、まだ一度も通していない。下の「[一度だけの準備](#一度だけの準備)」が済むまで、
+> develop へのマージのたびに release.yml は「Secrets が足りない」で赤く落ちる（アプリには影響しない）。
+
+---
+
+## 全体像
+
+```
+作業ブランチ（feat/…・fix/…。develop から切る）
+   │  PR（CI: build）── squash でマージ
+   ▼
+develop ─ マージ ─▶ release.yml（testflight）
+   │                   upload（macOS: xcode-27）
+   │                     承認済みの版でないかを App Store Connect で確かめ、
+   │                     開発用の証明書を使い捨てのキーチェーンに取り込み、
+   │                     make archive で署名ありの .xcarchive を作り、
+   │                     make export-ipa で送らずに書き出してエンタイトルメントを照合し（いまは警告だけ）、
+   │                     make upload で TestFlight の社内テスト専用として送る
+   │                   ▼
+   │                 TestFlight（社内テスト。審査には出ない）
+   │
+   │  版を上げ、CHANGELOG を整える（作業ブランチで）
+   ▼
+PR: develop → main ─ merge commit でマージ ─▶ release.yml（submit）
+                                                 upload（macOS）… 上と同じ。ただし審査に出せる形で送る
+                                                 submit（Linux）… ビルドの処理を待ち、版を用意し、
+                                                                  CHANGELOG をリリースノートに入れ、審査に出す
+                                                 ▼
+                                             Apple の審査 ─ 通れば自動で配信開始（AFTER_APPROVAL）
+                                                 ▼
+                                           tag-release.yml（3 時間おき）
+                                              配信中の版を見つけたら、そのビルドを作ったコミットに
+                                              タグ v<version> と GitHub Release を作る
+```
+
+| 誰が | 何を |
+|---|---|
+| 自動（build.yml） | PR と push のたびに `make build`・`make build-tests`・`make test`（アプリのテストをシミュレータで）・`make check-version`・署名なしの `make archive`（提出物と同じ Release・実機向けの組み立てを、マージ前に一度通す。版・ビルド番号・アイコン・ウィジェットの拡張・iCloud の知らせと共有の設定がアプリに入っているかも見る） |
+| 自動（release.yml、develop へのマージ） | アーカイブ（開発用の証明書で署名）、エンタイトルメントの照合（送らずに書き出す。いまは抜けていても警告だけ）、クラウド署名、**TestFlight の社内テスト専用**でアップロード |
+| 自動（release.yml、main へのマージ） | 上と同じアップロード（審査に出せる形）、処理待ち、バージョンの用意、リリースノート、**審査への提出** |
+| 自動（tag-release.yml） | 配信を検知し、配信されたビルドを作ったコミットにタグと GitHub Release を作成 |
+| 人 | 版を上げる、CHANGELOG を書く、App Store Connect の Web でしかできない設定、CloudKit のスキーマを本番へ移す、リジェクトの対応 |
+
+### ブランチ運用
+
+- **`main`** はリリースする版だけ。**`main` へのマージがリリースの合図になる。** リリースするつもりのない変更を main へ入れない。
+- **`develop`** は統合ブランチ。直接コミットせず、作業ブランチからの PR でだけ変える。**develop へのマージが TestFlight の合図になる。**
+- 作業ブランチは `develop` から切る（`feat/…`・`fix/…`）。作業ブランチ → develop は **squash** でマージする。
+- **develop → main の PR は「Create a merge commit」でマージする。** squash すると、main にだけ存在するコミットができて
+  develop と履歴が分かれ、次の develop → main から毎回 `Config/Base.xcconfig` と `CHANGELOG.md` で衝突する。
+  main の Ruleset は merge しか許さないようにする（下の「[6. ブランチと保護ルール](#6-ブランチと保護ルール)」）。
+
+### 二重に出さないための歯止め
+
+- **main:** `main` のバージョンに対応するタグ（`v<MARKETING_VERSION>`）が既にあれば、release.yml は何もしない。リリース後に
+  ドキュメント修正だけを main へ入れても、二重アップロードは起きない。タグがまだ無くても、その版が App Store Connect で
+  承認済み以降なら、アップロードせずに notice を出して終わる（`asc.py state --require-open`）。
+- **develop:** タグがあっても TestFlight へは送ろうとする（同じ版のビルドが TestFlight に増えるだけ）。ただし配信済み（タグあり）や
+  承認済みの版には、Apple が TestFlight 用のビルドも受け付けない。そのときはアーカイブの前に赤で止まり、版を上げるよう案内する。
+- **develop:** 続けてマージして実行が待たされたときは、もう先頭ではない古いコミットの実行は送らずに終える（先頭の実行が送る）。
+  ただし先頭までの差が手順書だけなら（先頭の push では release.yml が走らないので）、そのコミットを送る。
+  古い実行の再実行（Re-run）は、古い中身を新しい番号で送らないように止まる。
+- 審査に出す（submit ジョブ）のは main の実行だけ（job の `if` で `github.ref == refs/heads/main` を明示）。審査に出せる形で送る
+  `mode=submit` / `mode=upload` を main 以外から走らせると、upload ジョブの最初で止まる。develop から送れるのは社内テスト専用の
+  ビルド（`testFlightInternalTestingOnly`）だけで、Apple が審査にも外部テストにも出させない。
+- 同じ版が審査待ち・審査中なら、submit ジョブはビルドを差し替えずに止まる。前の版が審査中・配信待ちのまま次の版を main へ
+  入れると、前の版が片づいてから再実行するよう案内して止まる（App Store Connect は進行中の版を 1 つしか持てない）。
+- release.yml は同時に 1 つしか走らない（`concurrency`）。develop と main の実行も順に 1 つずつ走り、前のアップロードを途中で
+  打ち切らない。待っている実行が、後から来た実行に置き換えられて取り消されることもない（`queue: max`）。
+- 手順書だけの変更（`docs/**`・`*.md`。`CHANGELOG.md` は除く）では、release.yml は走らない（`on.push.paths`）。
+
+---
+
+## 一度だけの準備
+
+### 1. Apple 側で用意するもの
+
+配布用の証明書（Apple Distribution）やプロビジョニングプロファイルを手で作る必要は**無い**。App Store 向けの署名は
+export の段階で Xcode が用意する（自動署名 + クラウド管理の配布証明書）。手で用意する証明書は、アーカイブの署名に使う
+開発用の証明書（Apple Development）の .p12 だけ（下の「[署名ありのアーカイブ](#署名ありのアーカイブ)」）。
+
+| もの | どこで | 補足 |
+|---|---|---|
+| **アプリの Bundle ID** | Certificates, Identifiers & Profiles → Identifiers | `com.iam74k4.Inkling`（Explicit）。**iCloud**（CloudKit。コンテナ `iCloud.com.iam74k4.Inkling`）・**Push Notifications**・**App Groups**（`group.com.iam74k4.Inkling`）をオンにする |
+| **ウィジェットの Bundle ID** | 同じ | `com.iam74k4.Inkling.Widgets`（Explicit）。アプリと同じ **iCloud**（同じコンテナ。♡ のボタンが iCloud に直に書く）・**Push Notifications**（ウィジェットのプッシュ）・**App Groups**（同じグループ）をオンにする |
+| **アプリレコード** | App Store Connect → アプリ → **+** → 新規 App | プラットフォーム iOS、プライマリ言語は日本語、Bundle ID は上のもの、SKU は任意（例 `inkling-ios`）。名前は要件 S-1（商標）を調べてから |
+| **端末の登録（1 台以上）** | Certificates, Identifiers & Profiles → Devices | アーカイブは開発用のプロファイルで署名するので、チームに登録した端末が 1 台も無いとプロファイルを作れない |
+| **開発用の証明書（.p12）** | Xcode → 設定 → Accounts → Manage Certificates… | 書き出し方は「[署名ありのアーカイブ](#署名ありのアーカイブ)」 |
+
+手元の Xcode で一度実機に入れていれば、Bundle ID と Capability と端末は自動で登録されている。CI の export は**自動署名でも
+アプリ ID の登録や Capability の変更はしない**ので、登録されているかを Identifiers で確かめておく（足りないと、release.yml の
+アーカイブか書き出しで、プロファイルを作れずに止まる）。
+
+### 2. App Store Connect API キーを作る
+
+App Store Connect → **ユーザとアクセス** → **統合** → **App Store Connect API** → チームキー → **+**。
+
+- ロールは **Admin**。CI の export は、クラウド管理の配布証明書を API キーの権限で作る・使う。これには Admin が要り、
+  App Manager や Developer だと「Cloud signing permission error」で止まる。Admin はアップロード、バージョンの作成、
+  審査への提出の権限も含むので、キーは 1 本で足りる
+- チームキーなので、Apple-SaifuLog と同じキーを使ってもよい（.p8 を手元に残しているなら）。漏れたときに片方だけ止められるよう、
+  分けてもよい
+- **.p8 ファイルは一度しかダウンロードできない**。リポジトリは公開なので、.p8 をリポジトリに置かない（`.gitignore` で除外済み）
+
+### 3. Environment（`release`）の Secrets に入れる
+
+リポジトリ Secrets ではなく **Environment Secrets** に置く。App Store へ提出できる鍵なので、読める範囲を保護ルールの
+掛かったブランチ（main と develop）のコードだけに絞るため。
+
+1. Settings → **Environments** → New environment → 名前は `release`
+2. **Deployment branches and tags** を `Selected branches and tags` にし、`main` と `develop` だけを許可する
+   - develop は TestFlight のために要る。develop を足すと、審査に出すのを main に限っているのは Environment ではなく
+     ワークフローの条件（submit ジョブの `if` と、upload ジョブの「出す版かどうかを判定」）になる。その条件を develop で外されないことは
+     develop の Ruleset（直接 push できず、PR と `build` が必須。承認は 0 人）に頼っている。`.github/workflows/` を変える PR は、
+     develop へマージする前に差分を自分で見る
+   - 作業ブランチ（`feat/*` など）は足さない。保護ルールの無いブランチから Admin 権限の鍵を読めるようになるため
+3. **Environment secrets** に下の表を登録する
+
+**Required reviewers は付けないこと。** develop へのマージのたびと、tag-release の 3 時間おきの cron が承認待ちで止まる。
+
+| Secret 名 | 中身 |
+|---|---|
+| `ASC_API_KEY_ID` | API キーのキー ID（10 文字の英数字） |
+| `ASC_API_ISSUER_ID` | Issuer ID（UUID 形式） |
+| `ASC_API_KEY_P8` | .p8 ファイルの中身そのまま（`-----BEGIN PRIVATE KEY-----` から末尾まで） |
+| `APPLE_DEV_CERT_P12_BASE64` | 開発用の証明書（Apple Development）の .p12 を base64 にしたもの（`base64 -i <ファイル>` の出力） |
+| `APPLE_DEV_CERT_P12_PASSWORD` | その .p12 を書き出したときに付けたパスワード |
+
+### 4. 振る舞いを変えたいとき（Variables、任意）
+
+秘密ではないので、**リポジトリの** Variables に置く（Settings → Secrets and variables → Actions → Variables）。
+`ASC_AUTO_SUBMIT` は submit ジョブの job-level `if` で読んでいて、そこは Environment が解決される前に評価されるため、
+Environment 側に置くと効かない。
+
+| 変数名 | 既定 | 効果 |
+|---|---|---|
+| `ASC_AUTO_SUBMIT` | （未設定 = 提出する） | `false` にすると、main へのマージではアップロードだけして審査に出さない。手動実行で `mode=submit` を選んだときは、この値に関係なく提出する |
+| `ASC_RELEASE_TYPE` | `AFTER_APPROVAL` | `MANUAL` にすると、審査を通っても自分で配信開始を押すまで公開されない（押すまでタグも付かない） |
+| `BUILD_NUMBER_OFFSET` | `0` | ビルド番号の底上げ。0 以上の整数で、先頭に 0 を付けない。下の「[ビルド番号の決め方](#ビルド番号の決め方)」 |
+
+### 5. App Store Connect（Web）でしかできない初回設定
+
+ここが済んでいないと、main へのマージの submit ジョブは提出の段階で止まる（アップロードまでは進む。TestFlight には関係しない）。
+
+| 項目 | 内容 |
+|---|---|
+| アプリ情報 | 名前（要件 S-1）、サブタイトル、カテゴリ（ソーシャルネットワーキング。`project.yml` の `LSApplicationCategoryType` と揃える） |
+| 年齢制限 | 質問に答えて決める（要件 S-2） |
+| 価格と配信状況 | 価格、配信する国と地域 |
+| App のプライバシー | プライバシーポリシーの URL と、集めるデータの回答（要件 S-6・T-28。集めるのは通報のときの絵と iCloud のユーザーの ID だけ） |
+| スクリーンショット | 6.9 インチ（1320 × 2868）が必須。作り方の決まりは所有者の `app-promo-media` |
+| 説明文・サポート URL・著作権 | バージョンの画面で入れる |
+| App Review に関する情報 | 審査用のペア済みの Apple ID 2 つ、操作の動画、審査メモ（要件 S-5。ひとり使い（F-13）でも試せることを書く） |
+| 輸出コンプライアンス | `project.yml` で `ITSAppUsesNonExemptEncryption = NO` を入れているので、ビルドごとの質問は出ない |
+
+### 6. ブランチと保護ルール
+
+既定のブランチは `develop`（済み）。GitHub は手動実行（workflow_dispatch）を、既定ブランチにワークフローのファイルがあるときにしか
+受け付けないため、develop にしておく。
+
+main と develop の保護は **Ruleset** で行う（Settings → Rules → Rulesets → New branch ruleset）。**main 用と develop 用の 2 つに分ける**
+（許すマージの方法は Ruleset ごとの設定で、main だけを merge に絞るため）。Apple-SaifuLog と同じ設定。
+
+| 設定 | `main` の Ruleset | `develop` の Ruleset |
+|---|---|---|
+| Enforcement status | Active | Active |
+| Target branches | Include by pattern → `main` | Include by pattern → `develop` |
+| Restrict deletions | オン | オン |
+| Require a pull request before merging | オン（Required approvals は **0**） | オン（Required approvals は **0**） |
+| └ Allowed merge methods | **Merge だけ** | Merge と Squash |
+| Require status checks to pass | オン → **`build`** | オン → **`build`** |
+| Block force pushes | オン | オン |
+| Bypass list | 空 | 空 |
+
+- `build` は、build.yml が一度でも走らないと候補に出てこない。build.yml が入った PR で build が走ってから Ruleset を作る
+- 1 人で開発していると自分の PR は承認できないので、承認数は 0 にする
+- Settings → General → Pull Requests で **Allow merge commits**（develop → main）と **Allow squash merging**（作業ブランチ → develop）を有効にしておく
+
+### 7. リポジトリのセキュリティの設定
+
+| 設定 | 場所 | 理由 |
+|---|---|---|
+| actions の SHA での固定を必須にする | Settings → Actions → General → **Require actions to be pinned to a full-length commit SHA** | ワークフローの `uses:` はすべてコミットの SHA で固定してある。タグの付け替えで中身が差し替わっても、鍵を持つジョブで知らないコードが動かないようにする |
+| 使える actions を GitHub 製に限る | 同じ画面で **Allow iam74k4, and select non-iam74k4, actions and reusable workflows** → **Allow actions created by GitHub** だけ | 使っているのは `actions/checkout` と `actions/setup-python` だけ。ほかを足すときは、ここと一緒に見直す |
+| Private vulnerability reporting | Settings → Code security | 公開リポジトリで Admin 権限の鍵を CI に持たせているので、脆弱性を Issues に書かれる前に受け取れるようにする |
+
+### 8. CloudKit のスキーマを本番へ移す
+
+TestFlight と App Store のビルドは、iCloud の**本番の環境（Production）**を使う（書き出しで `aps-environment` が `production` に替わり、
+CloudKit も本番の環境につなぐ）。手元の Xcode から入れたビルドは開発用の環境（Development）なので、**本番へ移すまで、TestFlight では送り合えない**。
+
+1. CloudKit Console（icloud.developer.apple.com）で `iCloud.com.iam74k4.Inkling` を開く
+2. README の「[本番に移す前に（CloudKit Console）](../README.md#本番に移す前にcloudkit-console)」の手順で、`Report` を「作れるが読めない」にする（要件 T-19）
+3. **Deploy Schema Changes** で本番へ移す。移したあとで開発用の環境に型や欄を足したら、もう一度移す（足した版を TestFlight に送る前に）
+
+---
+
+## TestFlight で実機に入れる
+
+develop へのマージのたびに、TestFlight の**社内テスト専用**（`testFlightInternalTestingOnly`）でビルドが届く。審査には出ない。
+
+### 一度だけの準備（TestFlight）
+
+1. 上の「一度だけの準備」の 1〜3・6〜8 を済ませる
+2. App Store Connect → アプリ → **TestFlight** → 内部テストの **+** でグループを作り（例: 「ふたり」）、テスターを足す。
+   **自動配信をオン**にすると、処理が済んだビルドが自動で届く
+   - 内部テスターになれるのは、App Store Connect のチームのユーザ（最大 100 人）。ふたりで試す（要件 T-22）には、相手の
+     Apple アカウントを **ユーザとアクセス** でチームに招き（役割は「カスタマーサポート」など、いちばん狭いもので足りる）、
+     招待を受けてもらってからグループに足す
+   - 社内テスト専用のビルドは外部テストに回せない。チームに入れたくない人に配るときは、別に審査に出せるビルド（main）で外部テストを作る
+3. それぞれの iPhone に App Store から **TestFlight** アプリを入れ、App Store Connect と同じ Apple アカウントでサインインする
+
+### 毎回の流れ
+
+1. 作業ブランチの PR を develop へマージする（`build` が緑になってから）
+2. release.yml が走る。アップロードまで 15〜30 分。run の Summary に版とビルド番号が出る。そのあと App Store Connect の処理に 10 分〜1 時間
+3. TestFlight アプリに届いたビルドを入れる。実機で確かめる観点は [device-test.md](device-test.md)
+
+手順書だけのマージ（release.yml が走らない）のあとに、いまの develop を送り直したいときは、Actions → **release** →
+**Run workflow** → Use workflow from: **develop**、mode: **testflight**。
+
+### 知っておくこと
+
+- ビルド番号は、main へのマージと同じ release.yml の実行番号から付く。番号は飛ぶが、同じ版の中で重ならず、いつも前より大きい
+- 配信済み（タグあり）や承認済みの版には、Apple が TestFlight 用のビルドも受け付けない。リリースしたら、次の作業ブランチで
+  `MARKETING_VERSION` と CHANGELOG の先頭の見出しを次の版に上げる（上げるまで、develop へのマージのたびに赤く止まる）
+- TestFlight のビルドは 90 日で期限が切れる
+- iCloud は本番の環境を使う（上の 8）
+
+---
+
+## 毎回のリリース手順
+
+1. 作業ブランチで `Config/Base.xcconfig` の `MARKETING_VERSION` を上げ、`CHANGELOG.md` の先頭に `## [X.Y.Z]` の節を書く
+   （節はそのまま App Store の「このバージョンでの変更点」と GitHub Release の本文になる）。PR を develop へマージする
+2. TestFlight で届いたビルドを、実機 2 台で確かめる（[device-test.md](device-test.md)）
+3. develop → main の PR を作り、**Create a merge commit** でマージする
+4. release.yml が審査に出す。通れば配信が始まり（`AFTER_APPROVAL`）、tag-release がタグと GitHub Release を作る
+
+初めてのリリースでは、先に `ASC_AUTO_SUBMIT=false` にして main へマージし、TestFlight でそのビルドを確かめてから、
+Actions → release → Run workflow（main・`mode=submit`）で審査に出してもよい。
+
+### うまくいかないとき
+
+| 症状 | 見るところ |
+|---|---|
+| 「Secrets が足りません」 | 上の 3。Environment の名前が `release` か、配備ブランチに走らせたブランチが入っているか |
+| `Cloud signing permission error` | API キーのロールが Admin か（上の 2） |
+| `Your team has no devices…` | チームに端末が登録されているか（上の 1） |
+| プロファイルを作れない（Capability が無い） | アプリとウィジェットの Bundle ID の Capability（上の 1） |
+| 「配信済み（タグあり）」「承認済み」で止まる | 版を上げる（上の「知っておくこと」） |
+| TestFlight のビルドで送り合えない | CloudKit のスキーマを本番へ移したか（上の 8） |
+| エンタイトルメントの照合の警告 | 下の「[照合を止める扱いに戻す](#照合を止める扱いに戻す所有者が確かめてから)」 |
+
+---
+
+## 中身
+
+### `release.mk`
+
+`Makefile` の末尾で読み込む、提出用のターゲット。手元でも CI でも同じものを使う。
+
+| ターゲット | 何をするか |
+|---|---|
+| `make version` | `MARKETING_VERSION` を表示する（`scripts/check-version.sh --print`） |
+| `make check-version` | `MARKETING_VERSION` と `CHANGELOG.md` の先頭の見出しが一致するか確かめる |
+| `make archive` | Release の `.xcarchive` を `build/` に作る。版・ビルド番号・アイコン・ウィジェットの拡張・`remote-notification`・`CKSharingSupported` が入っているかを、できあがったアプリで確かめる |
+| `make export-ipa` | 送らずに `.ipa` を書き出し、アプリとウィジェットの署名とエンタイトルメント（キーと値）を照合する |
+| `make upload` | App Store Connect へ送る。`INTERNAL_BUILD=YES` なら TestFlight の社内テスト専用 |
+
+手元から送るのは、CI が使えないときの逃げ道。`make archive BUILD_NUMBER=<CI より大きい番号>` でアーカイブを作り直してから
+`make upload` する（手元では確認を聞く）。
+
+### `Config/ExportOptions.plist`
+
+`method=app-store-connect`・`destination=upload`・`signingStyle=automatic`・`manageAppVersionAndBuildNumber=false`（ビルド番号を
+書き換えさせない）・`testFlightInternalTestingOnly=false`（develop は release.mk が true にした写しを使う）。
+
+### 署名ありのアーカイブ
+
+release.yml は、アーカイブを開発用の証明書（Apple Development）で署名して作る（`make archive ARCHIVE_SIGNING=YES`）。
+署名なしのアーカイブにはエンタイトルメントが焼かれず、App Store 向けの掛け直し（export の段階のクラウド署名）も
+アーカイブにあるエンタイトルメントしか引き継がないため。署名なしのままだと、iCloud・App Groups・`aps-environment` が抜け、
+ふたりで送り合うこともウィジェットに出すこともできないビルドになる。
+
+証明書を Secrets に置いて毎回取り込むのは、使い捨てのランナーで自動署名に任せきりにすると、実行のたびに Xcode が API キーの
+権限で開発用の証明書を新しく作り、その秘密鍵がランナーと一緒に消えるため。
+
+公開リポジトリの Actions のログは誰でも読める。release.yml は証明書の名前（`Apple Development: 氏名 (…)`）を自分では出さないが、
+xcodebuild はアーカイブのログの署名の行にその名前を出す。
+
+#### 証明書（.p12）を用意する
+
+1. チームに端末が 1 台以上登録されているかを確かめる（Certificates, Identifiers & Profiles → Devices）
+2. Mac の Xcode → 設定 → Accounts で、チーム（`NL9ZXK2SGR`）を選び、**Manage Certificates…** を開く。秘密鍵のある
+   Apple Development の証明書が無ければ、左下の **+** → **Apple Development** で作る（Apple-SaifuLog と同じ証明書を使ってもよい）
+3. その証明書を右クリック → **Export Certificate** で .p12 に書き出す。**パスワードを必ず付ける**（空のパスワードは Secret に登録できない）。
+   openssl で作った .p12 は `security import` が読めないことがあるので、Xcode かキーチェーンアクセスで書き出す
+4. base64 にしてクリップボードへ写す: `base64 -i AppleDevelopment.p12 | pbcopy`
+5. Environment `release` の `APPLE_DEV_CERT_P12_BASE64` に 4 の中身、`APPLE_DEV_CERT_P12_PASSWORD` に 3 のパスワードを入れる
+6. 手元の .p12 を消す（秘密鍵が入っている）。リポジトリの中には置かない（`.gitignore` で除外済み）
+7. Actions → release → Run workflow → `mode=export` を走らせ、取り込みから書き出しまで通ることを確かめる
+
+#### 年に一度の更新
+
+Apple Development の証明書の期限は 1 年。30 日を切ると run の Annotations に警告が出て、切れるとアーカイブの前に止まる。
+上の 2〜7 で新しい証明書に差し替える。開発用の証明書を失効させても、配信済みのアプリには影響しない。
+
+#### 照合を止める扱いに戻す（所有者が確かめてから）
+
+送る前の照合（release.yml の「送る前に書き出して確かめる」）は、まだ `RELEASE_ENTITLEMENTS_CHECK=warn`（抜けていても警告だけ）。
+署名ありのアーカイブの経路を、このリポジトリではまだ一度も通していないため。
+
+1. 証明書の Secrets を入れ、Actions → release → Run workflow → `mode=export` を走らせる
+2. 「書き出すだけ（送信しない）」が緑で、アプリとウィジェットの両方に `OK: … のキーはすべて載っています` と
+   `OK: … のエンタイトルメントの値はすべて期待どおりです` が出ることを確かめる
+3. release.yml の「送る前に書き出して確かめる」から `RELEASE_ENTITLEMENTS_CHECK=warn` を外す PR を develop へ出す
+   （release.mk と release.yml のコメント、この文書の「警告だけ」の記述も直す）
+
+### ビルド番号の決め方
+
+```
+BUILD_NUMBER = BUILD_NUMBER_OFFSET + run_number × 100 + run_attempt
+```
+
+`run_number` は release.yml の実行ごとに増えて戻らず、失敗したジョブの再実行では `run_attempt` だけが増える。
+develop（TestFlight）と main（App Store）を同じ release.yml にしているのは、この番号を分け合うため（別のワークフローにすると
+`run_number` が 1 から別々に数えられ、同じ版の中で番号がぶつかる）。release.yml の名前を変えるか、手元から大きい番号で
+送ったときは、`BUILD_NUMBER_OFFSET` にそれより大きい値を入れる。
+
+tag-release.yml は、この式を逆にたどって、配信されたビルドを作った release.yml の実行（とそのコミット）を見つける。
+式を変えるときは tag-release.yml も一緒に直す。develop の実行が逆算に紛れることはない（逆算するのは配信中の版に紐づいた
+ビルドだけで、社内テスト専用のビルドは版に紐づけられない）。
+
+### `tag-release.yml`
+
+配信が始まった版に、タグ `v<version>` と GitHub Release で印を付ける。3 時間おきの cron と手動実行で動く。
+
+- 見るのは App Store Connect で配信中の版（`asc.py version-info --live`）。main のバージョンのタグと Release が既にあれば、
+  App Store Connect を見ずに終わる
+- タグを打つのは、配信されたビルドを作ったコミット（main の HEAD ではない）
+- 逆算できないとき（手元から送ったビルドなど）は、赤で止まって手動実行の `sha` でコミットの指定を求める
+- cron は既定ブランチ（develop）の定義で動くが、判定に読むのは常に main の中身。main にまだリリースの中身（`scripts/check-version.sh`）が
+  無いうちは何もせずに終わる。Apple-SaifuLog と同じく、最初のリリースまでは Actions → tag-release → **Disable workflow** で
+  止めておき、初めて main へマージするときに **Enable workflow** で戻してもよい
+
+### `scripts/`
+
+| ファイル | 役目 |
+|---|---|
+| `asc.py` | App Store Connect API の小さな道具（`wait-build`・`submit`・`state`・`version-info`）。Apple-SaifuLog と同じもの |
+| `requirements.in` / `requirements.txt` | `asc.py` の依存（PyJWT）。`requirements.txt` は版とハッシュで固定した生成物で、Dependabot が上げる |
+| `check-version.sh` | `MARKETING_VERSION` を読む唯一の場所。`CHANGELOG.md` の先頭の見出しとも照らす |
+| `changelog-section.sh` | `CHANGELOG.md` から版の節を取り出す（`--plain` で App Store 向けに Markdown の記号を外す） |
+| `pick-simulator.sh` | テストを動かすシミュレータ（いちばん新しい iOS の iPhone）を選ぶ |
+
+### ランナーと道具の版
+
+`runs-on: xcode-27`（iOS 27 SDK 入りの Xcode 27）。Xcode は `DEVELOPER_DIR` のパスで、XcodeGen は版と SHA-256 で固定している。
+上げるときは build.yml と release.yml を同じ PR で直す（CI で通ったものと提出物を同じ道具で作るため）。Dependabot はこれらを追えない。
+
+---
+
+## 関連ファイル
+
+- `.github/workflows/build.yml` / `release.yml` / `tag-release.yml` / `.github/dependabot.yml`
+- `Makefile` / `release.mk` / `Config/ExportOptions.plist` / `Config/Base.xcconfig`（`MARKETING_VERSION`）/ `CHANGELOG.md`
+- `scripts/asc.py` / `check-version.sh` / `changelog-section.sh` / `pick-simulator.sh`
