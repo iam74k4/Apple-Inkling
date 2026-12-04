@@ -125,6 +125,8 @@ struct HistoryCacheTests {
 }
 
 /// ウィジェットから開く一枚（要件 F-20）と、VoiceOver・共有の呼び名。
+/// CanvasScreen の関数は MainActor にあるので、テストも MainActor で動かす（Swift 6 の並行性の警告を出さない）。
+@MainActor
 struct OpenURLAndTitleTests {
     @Test func ウィジェットのURLからその一枚を開く() throws {
         let store = HistoryStore(directory: FileManager.default.temporaryDirectory.appending(path: "open-\(UUID().uuidString)"))

@@ -1,0 +1,143 @@
+name: build
+
+# ビルドとテストが通ることと、提出用のアーカイブが作れることを見る CI（要件 T-22）。
+# これが無いと、コンパイルすら確認されていない変更が develop に入り、そのまま TestFlight へ送られうる。
+#
+# ジョブ名 build がそのまま status check の名前になり、main / develop の保護ルールで
+# 必須チェックに指定している（docs/release-flow.md）。名前を変えると、保護ルールが
+# 来ないチェックを待ち続けて、どの PR もマージできなくなる。
+# 形は Apple-SaifuLog の build.yml に揃えている（Inkling に無いコアのパッケージ・String Catalog・UI テストの段は持たない）。
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+# PR は最新の push だけ見れば足りるので、ブランチ（ref）ごとのグループにして打ち切る。
+# main / develop への push は各コミットの結果を残したいので、コミット（SHA）ごとの
+# グループにして、打ち切りも置き換えも起きないようにする。
+# ref ごとのグループのままだと、cancel-in-progress: false でも、待っている実行は後から
+# 来た実行に置き換えられて取り消される（待機は 1 つまで）。続けてマージしたときに
+# 途中のマージコミットの build が走らず、統合ブランチに「ビルドが通るか確認されていない
+# コミット」が残る。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  # Xcode はパスで固定する（sudo xcode-select より簡単で、ステップごとの食い違いも起きない）。
+  # ランナーの既定の Xcode はイメージの更新で動くため、上がった日に新しい警告や
+  # 並行性チェックの厳格化で突然赤くなる。上げるときは意図的な PR で、
+  # release.yml の同じ値と一緒に上げる（CI で通ったものと提出物を同じ Xcode で作るため）。
+  DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
+  # XcodeGen はランナーに入っていないので、版を固定した公式の zip を取ってくる。
+  # brew install は版を固定できず、上がった日に生成されるプロジェクトが変わりうる。
+  # SHA-256 は GitHub の Release に載っている値（asset の digest）。
+  # Dependabot はここを見ないので、上げるときは手で、release.yml と一緒に上げる。
+  XCODEGEN_VERSION: "2.46.0"
+  XCODEGEN_SHA256: 4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806
+
+jobs:
+  build:
+    # iOS 27 SDK 入りの Xcode 27 が載っているイメージ。Apple-SaifuLog・Apple-NotchPocket と同じ。
+    # xcode-27 が GA でラベルを変えたら、release.yml と一緒に直す。
+    runs-on: xcode-27
+    # 固まったときに macOS ランナーを 6 時間（既定の上限）使い切らないようにする。
+    # シミュレータ向けのビルド、アプリのテスト（シミュレータの起動を含む）、Release の実機向けアーカイブを見込んだ値。
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # 失敗したときに、どのツールチェーンで起きたのかを追えるようにする。
+      # DEVELOPER_DIR が無いときは、イメージ側で Xcode が入れ替わっている。
+      # 入っている Xcode を並べておくと、どの値に直せばよいかがログだけで分かる。
+      - name: ツールチェーンを表示
+        run: |
+          if [ ! -d "$DEVELOPER_DIR" ]; then
+            echo "::error::$DEVELOPER_DIR がありません。ランナーのイメージが変わった可能性があります。"
+            ls -d /Applications/Xcode*.app || true
+            exit 1
+          fi
+          xcodebuild -version
+          swift --version
+          echo "iOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "iOS Simulator SDK: $(xcrun --sdk iphonesimulator --show-sdk-version)"
+
+      # Inkling.xcodeproj は生成物で .gitignore している。先に XcodeGen を入れないと
+      # make build（の中の make generate）が動かない。
+      # bin/xcodegen は同じ zip の share/xcodegen/SettingPresets を相対パスで読むので、
+      # bin だけを抜き出さず、展開した形のまま PATH に通す。
+      - name: XcodeGen を入れる
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/xcodegen.zip" \
+            "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
+          echo "$XCODEGEN_SHA256  $RUNNER_TEMP/xcodegen.zip" | shasum -a 256 -c
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/xcodegen/bin/xcodegen" --version
+
+      # xcodebuild を直に呼ばず make build を通す。開発者が手元で叩くのと同じ経路になり、
+      # 「手元では通るのに CI では落ちる」の原因を引数の違いに求めずに済む。
+      - name: ビルド
+        run: make build
+
+      # 以降のステップは、前のステップが落ちても走らせる（!cancelled()）。
+      # ビルドの失敗とテストの失敗、版の食い違いを 1 回の実行でまとめて見られるようにする。
+      #
+      # アプリのテスト（InklingTests）と、スキームのテストに入っている全ターゲットをコンパイルする。
+      # 上の make build はスキームの build アクションなので、テストのターゲットがコンパイルできなくなっても通ってしまう。
+      - name: アプリのテストをビルド
+        if: ${{ !cancelled() }}
+        run: make build-tests
+
+      # 保存したデータの読み込み・再生の時刻・宛先と綴りの並び・返事の段取り・ウィジェットに出す絵の選び方などを、
+      # シミュレータで動かす。機種は決め打ちせず、ランナーにある iPhone のシミュレータから
+      # scripts/pick-simulator.sh が選ぶ（make test の TEST_DESTINATION の既定）。
+      - name: アプリのテスト
+        if: ${{ !cancelled() }}
+        # 出力をファイルにも残す（最後の「失敗したテストのまとめ」が読む）。pipefail で、tee を挟んでもテストの失敗で止まる。
+        run: |
+          set -o pipefail
+          mkdir -p build/logs
+          make test 2>&1 | tee build/logs/app-test.log
+
+      # Config/Base.xcconfig と CHANGELOG.md が食い違ったまま main へ進むと、
+      # App Store のリリースノートが別バージョンのものになる。
+      # リリースノートは CHANGELOG の節をそのまま使うため、ここでずれを止める。
+      - name: バージョンの整合を確認
+        if: ${{ !cancelled() }}
+        run: make check-version
+
+      # 提出物の組み立て経路をマージ前に一度通す。上の make build はシミュレータ向けの Debug で、
+      # 提出物（Release・実機向け）を作る make archive と、その中のアーカイブの検査（アプリが
+      # 入っているか＝SKIP_INSTALL、バージョンとビルド番号が Info.plist に反映されるか、
+      # アイコンとウィジェットの拡張が入っているか、iCloud の知らせと共有の設定があるか）は、
+      # ここが無いと develop へのマージ後の release.yml（TestFlight）で初めて走る。
+      #
+      # 署名なし（ARCHIVE_SIGNING=NO）で、ASC_* も渡さないので Secrets は要らない
+      # （release.mk の release-auth は 3 つとも無い状態を受け付ける）。提出物（release.yml）は開発用の
+      # 証明書で署名してアーカイブするが、PR ごとに走るここは証明書（Environment release の Secrets）を
+      # 読めないので署名しない。組み立ての経路とアーカイブの検査は、署名なしでも同じように通る。
+      # BUILD_NUMBER を渡すのは、ビルド番号の上書きが Info.plist に届くかの検査まで通すため。値は検査用で、
+      # 何も送らない。xcconfig の既定値（CURRENT_PROJECT_VERSION = 1）と同じ値を渡すと、上書きが届いて
+      # いなくても番号が一致して検査が素通りするので、既定値と重ならない値にする。
+      # Makefile の make ci も同じ値を使う（片方を変えたらもう片方も）。
+      - name: 提出用のアーカイブまで通す
+        if: ${{ !cancelled() }}
+        run: make archive ARCHIVE_SIGNING=NO BUILD_NUMBER=99999
+
+      # 落ちたテストの行だけを、ジョブの最後にまとめて出す。テストの出力は長く、ログを API で読むと末尾の
+      # 数千行しか返らず、失敗の行が読めないことがあるため。読むだけで、何も変えない。
+      - name: 失敗したテストのまとめ
+        if: ${{ failure() }}
+        run: |
+          for log in build/logs/*.log; do
+            [ -f "$log" ] || continue
+            echo "== $log"
+            grep -E ": error: -\[|:[0-9]+:[0-9]+: error:|✘|Expectation failed|Caught error" "$log" | head -300 || true
+          done
