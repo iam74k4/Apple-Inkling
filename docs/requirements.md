@@ -145,7 +145,7 @@ R-7〜R-10・F-21 の画面の案は、Claude の Artifact「Inkling アイデ�
 
 ### 試し方
 
-- T-22 Apple ID 2つと端末2台で試す
+- T-22 Apple ID 2つと端末2台で試す。実機で確かめる観点は docs/device-test.md
 - T-23 WidgetKit の開発者モードで更新の上限を外して試す。本番に近い届き方は、上限を戻して別に測る
 - T-24 中継は開発用と本番用の APNs を分ける
 
