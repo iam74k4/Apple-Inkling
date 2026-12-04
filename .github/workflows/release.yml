@@ -122,7 +122,17 @@ jobs:
             # 古いコミットを、新しいビルド番号で送らない（TestFlight で入れた人に、前の中身が届いてしまう）。
             # 続けてマージして実行が待たされたときは、後のコミットの実行が送るので、これは送らずに終える。
             # 古い実行のやり直し（Re-run）や手動の実行でずれていたら、先頭を選んで走らせ直すよう案内して止める。
+            # ただし、先頭までの差が手順書だけ（on.push.paths で外しているもの）なら、先頭の push では release.yml が
+            # 走らないので、このコミットをそのまま送る（中身は先頭と同じ）。
             TIP=$(git rev-parse -q --verify "refs/remotes/origin/${GITHUB_REF_NAME}" || true)
+            if [ -n "$TIP" ] && [ "$TIP" != "$GITHUB_SHA" ] && git merge-base --is-ancestor "$GITHUB_SHA" "$TIP"; then
+              # on.push.paths と同じ決まり（docs/** と *.md を外し、CHANGELOG.md は含める）。変えるときは両方を直す。
+              if ! git diff --name-only "$GITHUB_SHA" "$TIP" | grep -Ev '^docs/|\.md$' | grep -q . \
+                  && ! git diff --name-only "$GITHUB_SHA" "$TIP" | grep -qx 'CHANGELOG.md'; then
+                echo "先頭（${TIP::7}）までの差は手順書だけです。このコミットを送ります。"
+                TIP=$GITHUB_SHA
+              fi
+            fi
             if [ -n "$TIP" ] && [ "$TIP" != "$GITHUB_SHA" ]; then
               if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_RUN_ATTEMPT" = 1 ]; then
                 echo "GO=false" >> "$GITHUB_ENV"

@@ -71,6 +71,7 @@ PR: develop → main ─ merge commit でマージ ─▶ release.yml（submit�
 - **develop:** タグがあっても TestFlight へは送ろうとする（同じ版のビルドが TestFlight に増えるだけ）。ただし配信済み（タグあり）や
   承認済みの版には、Apple が TestFlight 用のビルドも受け付けない。そのときはアーカイブの前に赤で止まり、版を上げるよう案内する。
 - **develop:** 続けてマージして実行が待たされたときは、もう先頭ではない古いコミットの実行は送らずに終える（先頭の実行が送る）。
+  ただし先頭までの差が手順書だけなら（先頭の push では release.yml が走らないので）、そのコミットを送る。
   古い実行の再実行（Re-run）は、古い中身を新しい番号で送らないように止まる。
 - 審査に出す（submit ジョブ）のは main の実行だけ（job の `if` で `github.ref == refs/heads/main` を明示）。審査に出せる形で送る
   `mode=submit` / `mode=upload` を main 以外から走らせると、upload ジョブの最初で止まる。develop から送れるのは社内テスト専用の
