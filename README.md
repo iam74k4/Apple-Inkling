@@ -3,6 +3,7 @@
 2人のホーム画面に、手書きの一枚を置き合う iPhone のアプリ（仮称）。チャットのように速さを競わず、手紙のようにそっと届く。
 
 - 要件（デザイン・機能・技術）: [docs/requirements.md](docs/requirements.md)
+- 実機で確かめること（テストの観点）: [docs/device-test.md](docs/device-test.md)
 - 今の段階: 試作 M0（自分の端末だけで動かす）・M1（ウィジェットのプッシュの試し打ち）・M2 の一歩目（iCloud の共有で、ふたりで送り合う）
 
 ## ブランチ
