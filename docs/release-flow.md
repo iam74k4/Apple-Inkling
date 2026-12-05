@@ -28,9 +28,10 @@ develop ─ マージ ─▶ release.yml（testflight）
    │                     開発用の証明書を使い捨てのキーチェーンに取り込み、
    │                     make archive で署名ありの .xcarchive を作り、
    │                     make export-ipa で送らずに書き出してエンタイトルメントを照合し（いまは警告だけ）、
-   │                     make upload で TestFlight の社内テスト専用として送る
+   │                     make upload で TestFlight へ送る（既定は社内テスト専用。
+   │                     Variable TESTFLIGHT_EXTERNAL=true なら外部テストにも回せる形）
    │                   ▼
-   │                 TestFlight（社内テスト。審査には出ない）
+   │                 TestFlight（審査には出ない）
    │
    │  版を上げ、CHANGELOG を整える（作業ブランチで）
    ▼
@@ -49,7 +50,7 @@ PR: develop → main ─ merge commit でマージ ─▶ release.yml（submit�
 | 誰が | 何を |
 |---|---|
 | 自動（build.yml） | PR と push のたびに `make build`・`make build-tests`・`make test`（アプリのテストをシミュレータで）・`make check-version`・署名なしの `make archive`（提出物と同じ Release・実機向けの組み立てを、マージ前に一度通す。版・ビルド番号・アイコン・ウィジェットの拡張・iCloud の知らせと共有の設定がアプリに入っているかも見る） |
-| 自動（release.yml、develop へのマージ） | アーカイブ（開発用の証明書で署名）、エンタイトルメントの照合（送らずに書き出す。いまは抜けていても警告だけ）、クラウド署名、**TestFlight の社内テスト専用**でアップロード |
+| 自動（release.yml、develop へのマージ） | アーカイブ（開発用の証明書で署名）、エンタイトルメントの照合（送らずに書き出す。いまは抜けていても警告だけ）、クラウド署名、**TestFlight** へアップロード（既定は社内テスト専用。`TESTFLIGHT_EXTERNAL=true` なら外部テストにも回せる形） |
 | 自動（release.yml、main へのマージ） | 上と同じアップロード（審査に出せる形）、処理待ち、バージョンの用意、リリースノート、**審査への提出** |
 | 自動（tag-release.yml） | 配信を検知し、配信されたビルドを作ったコミットにタグと GitHub Release を作成 |
 | 人 | 版を上げる、CHANGELOG を書く、App Store Connect の Web でしかできない設定、CloudKit のスキーマを本番へ移す、リジェクトの対応 |
@@ -74,8 +75,11 @@ PR: develop → main ─ merge commit でマージ ─▶ release.yml（submit�
   ただし先頭までの差が手順書だけなら（先頭の push では release.yml が走らないので）、そのコミットを送る。
   古い実行の再実行（Re-run）は、古い中身を新しい番号で送らないように止まる。
 - 審査に出す（submit ジョブ）のは main の実行だけ（job の `if` で `github.ref == refs/heads/main` を明示）。審査に出せる形で送る
-  `mode=submit` / `mode=upload` を main 以外から走らせると、upload ジョブの最初で止まる。develop から送れるのは社内テスト専用の
-  ビルド（`testFlightInternalTestingOnly`）だけで、Apple が審査にも外部テストにも出させない。
+  `mode=submit` / `mode=upload` を main 以外から走らせると、upload ジョブの最初で止まる。develop から送るのは、既定では社内テスト専用の
+  ビルド（`testFlightInternalTestingOnly`）で、Apple が審査にも外部テストにも出させない。
+  Variable `TESTFLIGHT_EXTERNAL=true` にしたリポジトリでは、develop のビルドも印を付けずに送る（外部テストに回すため）。
+  そのビルドも submit ジョブは通らないので自動では審査に出ないが、App Store Connect の画面で版に手で紐づけると出せてしまう。
+  **App Store の版には、main の実行が送ったビルドだけを紐づける**（submit ジョブが自動で行う。手では触らない）。
 - 同じ版が審査待ち・審査中なら、submit ジョブはビルドを差し替えずに止まる。前の版が審査中・配信待ちのまま次の版を main へ
   入れると、前の版が片づいてから再実行するよう案内して止まる（App Store Connect は進行中の版を 1 つしか持てない）。
 - release.yml は同時に 1 つしか走らない（`concurrency`）。develop と main の実行も順に 1 つずつ走り、前のアップロードを途中で
@@ -150,6 +154,7 @@ Environment 側に置くと効かない。
 | `ASC_AUTO_SUBMIT` | （未設定 = 提出する） | `false` にすると、main へのマージではアップロードだけして審査に出さない。手動実行で `mode=submit` を選んだときは、この値に関係なく提出する |
 | `ASC_RELEASE_TYPE` | `AFTER_APPROVAL` | `MANUAL` にすると、審査を通っても自分で配信開始を押すまで公開されない（押すまでタグも付かない） |
 | `BUILD_NUMBER_OFFSET` | `0` | ビルド番号の底上げ。0 以上の整数で、先頭に 0 を付けない。下の「[ビルド番号の決め方](#ビルド番号の決め方)」 |
+| `TESTFLIGHT_EXTERNAL` | （未設定 = 社内テスト専用） | `true` にすると、develop へのマージのビルドを社内テスト専用の印を付けずに送り、TestFlight の外部テストに回せるようにする。Inkling は `true`（ふたりで試す相手を、チームに入れずに外部テストで招くため。下の「[外部テストで配る](#外部テストで配るふたりで試す)」）。`true`・`false` 以外の値は、upload ジョブの最初で止まる |
 
 ### 5. App Store Connect（Web）でしかできない初回設定
 
@@ -210,18 +215,36 @@ CloudKit も本番の環境につなぐ）。手元の Xcode から入れたビ�
 
 ## TestFlight で実機に入れる
 
-develop へのマージのたびに、TestFlight の**社内テスト専用**（`testFlightInternalTestingOnly`）でビルドが届く。審査には出ない。
+develop へのマージのたびに、TestFlight にビルドが届く。審査には出ない。既定は**社内テスト専用**（`testFlightInternalTestingOnly`）で、
+Inkling はリポジトリの Variable `TESTFLIGHT_EXTERNAL` を `true` にして、**外部テストにも回せる形**で送っている（下の「[外部テストで配る](#外部テストで配るふたりで試す)」）。
 
 ### 一度だけの準備（TestFlight）
 
 1. 上の「一度だけの準備」の 1〜3・6〜8 を済ませる
-2. App Store Connect → アプリ → **TestFlight** → 内部テストの **+** でグループを作り（例: 「ふたり」）、テスターを足す。
+2. App Store Connect → アプリ → **TestFlight** → 内部テストの **+** でグループを作り（例: 「自分」）、テスターを足す。
    **自動配信をオン**にすると、処理が済んだビルドが自動で届く
    - 内部テスターになれるのは、App Store Connect のチームのユーザ（最大 100 人）。ふたりで試す（要件 T-22）には、相手の
      Apple アカウントを **ユーザとアクセス** でチームに招き（役割は「カスタマーサポート」など、いちばん狭いもので足りる）、
      招待を受けてもらってからグループに足す
-   - 社内テスト専用のビルドは外部テストに回せない。チームに入れたくない人に配るときは、別に審査に出せるビルド（main）で外部テストを作る
+   - 社内テスト専用のビルドは外部テストに回せない。チームに入れたくない人に配るときは、下の「外部テストで配る」
 3. それぞれの iPhone に App Store から **TestFlight** アプリを入れ、App Store Connect と同じ Apple アカウントでサインインする
+
+### 外部テストで配る（ふたりで試す）
+
+ふたりで試す相手（要件 T-22）を App Store Connect のチームに入れずに招くときは、外部テストを使う。個人開発のチームなので、
+内部テストのテスターは自分だけになる。
+
+1. リポジトリの Variable `TESTFLIGHT_EXTERNAL` を `true` にする（Settings → Secrets and variables → Actions → Variables）。
+   develop へのマージで、外部テストにも回せる形のビルドが届くようになる。それまでに届いた社内テスト専用のビルドは、外部テストに足せない
+2. App Store Connect → アプリ → **TestFlight** → **テスト情報** に、ベータ版の説明（必須）とフィードバック用のメールを入れる。
+   プライバシーポリシーの URL は、決まっていれば入れる（要件 S-6。App Store に出すときは要る）
+3. 同じ画面の **ベータ版 App Review 情報** に、連絡先（名前・電話番号・メール）と審査メモを入れる。サインインの要るアプリではない
+   （iCloud を使う）ので、サインイン情報は要らない。審査メモには、ひとり使い（F-13）でも試せることと、ふたりで使うには
+   iCloud にサインインした端末が 2 台要ることを書く
+4. 外部テストの **+** でグループを作り（例: 「ふたり」）、ビルドを足して、**ベータ版 App Review に提出** する。
+   審査はその版の最初のビルドだけで、同じ版の次のビルドは多くの場合すぐ通る。版を上げると、また最初のビルドが審査を待つ
+5. 審査を通ったら、グループにテスターをメールアドレスで足す（招待のメールが届く）か、公開リンクを作って渡す
+6. グループの **自動配信** をオンにすると、審査を通ったビルドが自動で届く
 
 ### 毎回の流れ
 
@@ -343,7 +366,8 @@ develop（TestFlight）と main（App Store）を同じ release.yml にしてい
 
 tag-release.yml は、この式を逆にたどって、配信されたビルドを作った release.yml の実行（とそのコミット）を見つける。
 式を変えるときは tag-release.yml も一緒に直す。develop の実行が逆算に紛れることはない（逆算するのは配信中の版に紐づいた
-ビルドだけで、社内テスト専用のビルドは版に紐づけられない）。
+ビルドだけで、社内テスト専用のビルドは版に紐づけられない。`TESTFLIGHT_EXTERNAL=true` で送った develop のビルドは紐づけられるので、
+版には手で紐づけない。紐づけるのは submit ジョブだけ）。
 
 ### `tag-release.yml`
 
