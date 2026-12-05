@@ -8,7 +8,7 @@
 #   make export-ipa                    アーカイブから .ipa を書き出すだけ（送信しない。疎通確認用）
 #   make upload                        アーカイブを App Store Connect へ送る（本当に送信される）
 #                                      ビルド番号は make archive の BUILD_NUMBER で決まる（upload では変えられない）
-#                                      INTERNAL_BUILD=YES で送ると、TestFlight の社内テスト専用になる（develop へのマージ）
+#                                      INTERNAL_BUILD=YES で送ると、TestFlight の社内テスト専用になる（develop へのマージの既定）
 #
 # 認証: 環境変数 ASC_API_KEY_ID / ASC_API_ISSUER_ID / ASC_API_KEY_PATH（.p8 のパス）が
 # 3 つとも揃っていれば App Store Connect API キーで認証する。1 つも無ければ、Xcode に
@@ -107,6 +107,8 @@ RELEASE_ENTITLEMENT_VALUES ?= \
 #
 # YES を渡すのは release.yml の develop へのマージ（と mode=testflight）だけ。main へのマージや
 # mode=submit / upload / export は NO（既定）のままにする。develop のビルドが、取り違えて審査に出ないようにするため。
+# リポジトリの Variable TESTFLIGHT_EXTERNAL が true のときは、develop のビルドも NO で送る（TestFlight の外部テストに
+# 回すため。要件 S-7）。そのときも、自動で審査に出すのは main の実行が送ったビルドだけ。
 # Apple-SaifuLog では診断画面を入れるかも兼ねるが、Inkling には診断画面が無いので、送り方だけを決める。
 INTERNAL_BUILD ?= NO
 
@@ -358,6 +360,7 @@ export-ipa: release-auth
 #
 # INTERNAL_BUILD=YES（develop へのマージ）は、testFlightInternalTestingOnly を true にした写しで送る。
 # develop のビルドが、審査や外部テストへ回らないようにするため（Apple が社内テスト専用のビルドを受け付けない）。
+# TESTFLIGHT_EXTERNAL=true のリポジトリでは、release.yml が develop のビルドも INTERNAL_BUILD=NO で送る。
 #
 # 手元の端末から叩いたときだけ確認を挟む。本当に送信され、同じビルド番号では
 # 二度と送れなくなるため。CI（CI=true、標準入力が端末でない）では聞かない。

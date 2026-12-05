@@ -4,7 +4,9 @@ name: release
 #
 #   develop へのマージ … 署名ありのアーカイブを作り、TestFlight の社内テスト専用（testFlightInternalTestingOnly）で
 #                        App Store Connect へ送る。審査には出さない（社内テスト専用のビルドは、Apple が審査にも外部テストにも
-#                        出させない）。処理が終わると、iPhone の TestFlight アプリから入れられる
+#                        出させない）。処理が終わると、iPhone の TestFlight アプリから入れられる。
+#                        リポジトリの Variable TESTFLIGHT_EXTERNAL を true にすると、社内テスト専用の印を付けずに送り、
+#                        TestFlight の外部テストにも回せる（Inkling はふたりで試すために使う。審査に出すのは、このときも main だけ）
 #   main へのマージ    … 同じようにアーカイブを作って送り、処理を待って、バージョンにビルドを紐づけ、審査に出す
 #
 #   upload  … 開発用の証明書を一時キーチェーンに取り込んで署名ありのアーカイブを作り、クラウド署名で
@@ -39,7 +41,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "どこまでやるか（testflight: TestFlight の社内テスト専用で送るだけ / submit: 審査に出すまで。main だけ / upload: アップロードまで。main だけ / export: 書き出すだけで送信しない）"
+        description: "どこまでやるか（testflight: TestFlight へ送るだけ。既定は社内テスト専用 / submit: 審査に出すまで。main だけ / upload: アップロードまで。main だけ / export: 書き出すだけで送信しない）"
         type: choice
         options: [testflight, submit, upload, export]
         default: testflight
@@ -92,15 +94,28 @@ jobs:
 
       # 進めるかどうかは GO（GITHUB_ENV）で後続へ渡す。ここで決め、App Store Connect の
       # 状態を見たところ（下の「承認済みの版でないか確かめる」）で取り消すことがある。
-      # TestFlight の社内テスト専用で送るか（release.mk の INTERNAL_BUILD）も、ここで MODE から決める。
+      # TestFlight の社内テスト専用で送るか（release.mk の INTERNAL_BUILD）も、ここで MODE と TESTFLIGHT_EXTERNAL から決める。
       - name: 出す版かどうかを判定
         id: plan
+        env:
+          # リポジトリの Variables に置く（docs/release-flow.md の「振る舞いを変えたいとき」）。
+          TESTFLIGHT_EXTERNAL: ${{ vars.TESTFLIGHT_EXTERNAL }}
         run: |
           # バージョンの読み方は scripts/check-version.sh の 1 か所に寄せている。
           VERSION=$(./scripts/check-version.sh --print)
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          # develop のビルド（testflight）だけを社内テスト専用で送る。main への push とほかの mode は、審査に出せる形で送る。
-          if [ "$MODE" = testflight ]; then
+          # 打ち間違い（True・yes など）を黙って社内テスト専用に倒すと、外部テスターにビルドが届かない理由が分からない。
+          case "$TESTFLIGHT_EXTERNAL" in
+            "" | true | false) ;;
+            *)
+              echo "::error::Variable TESTFLIGHT_EXTERNAL は true か false にしてください（いま: ${TESTFLIGHT_EXTERNAL}）。"
+              exit 1 ;;
+          esac
+          # develop のビルド（testflight）は、既定で社内テスト専用で送る。main への push とほかの mode は、審査に出せる形で送る。
+          # TESTFLIGHT_EXTERNAL=true なら、develop のビルドも印を付けずに送り、外部テストに回せるようにする（要件 S-7）。
+          # 印が無いビルドは、App Store Connect の画面で版に手で紐づけると審査にも出せてしまう。自動で審査に出すのは
+          # main の実行が送った番号のビルドだけ（submit ジョブの wait-build --build）なので、手で紐づけないことに頼る。
+          if [ "$MODE" = testflight ] && [ "$TESTFLIGHT_EXTERNAL" != true ]; then
             echo "INTERNAL_BUILD=YES" >> "$GITHUB_ENV"
           else
             echo "INTERNAL_BUILD=NO" >> "$GITHUB_ENV"
@@ -151,7 +166,11 @@ jobs:
               exit 1
             fi
             echo "GO=true" >> "$GITHUB_ENV"
-            echo "v$VERSION を TestFlight の社内テスト専用で送ります（審査には出しません。ブランチ: ${GITHUB_REF_NAME}）。"
+            if [ "$TESTFLIGHT_EXTERNAL" = true ]; then
+              echo "v$VERSION を TestFlight へ、外部テストにも回せる形で送ります（審査には出しません。ブランチ: ${GITHUB_REF_NAME}）。"
+            else
+              echo "v$VERSION を TestFlight の社内テスト専用で送ります（審査には出しません。ブランチ: ${GITHUB_REF_NAME}）。"
+            fi
           elif git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
             # タグがある = 配信済みの版。バージョンを上げずに main へマージした
             # （ドキュメント修正など）だけなので、アップロードしない。
@@ -420,7 +439,8 @@ jobs:
 
       # exportArchive の destination=upload（Config/ExportOptions.plist）で、書き出しと
       # 送信を 1 回で行う。altool は非推奨が続いているので使わない。
-      # develop（INTERNAL_BUILD=YES）は、release.mk が testFlightInternalTestingOnly を true にした写しで送る。
+      # develop（INTERNAL_BUILD=YES。TESTFLIGHT_EXTERNAL=true のときは NO）は、release.mk が
+      # testFlightInternalTestingOnly を INTERNAL_BUILD に合わせた写しで送る。
       - name: App Store Connect へアップロード
         id: upload
         if: env.GO == 'true' && env.MODE != 'export'
@@ -434,12 +454,19 @@ jobs:
           echo "uploaded=true" >> "$GITHUB_OUTPUT"
           echo "アップロード完了（ビルド ${BUILD}）。"
           if [ "$MODE" = testflight ]; then
-            echo "::notice::v${VERSION}（ビルド ${BUILD}）を TestFlight の社内テスト専用で送りました。App Store Connect の処理（10 分〜1 時間）が終わると、iPhone の TestFlight アプリから入れられます（docs/release-flow.md の「TestFlight で実機に入れる」）。"
+            if [ "$INTERNAL_BUILD" = YES ]; then
+              KIND="社内テスト専用"
+              NOTE="審査には出していません（社内テスト専用のビルドは審査にも外部テストにも出せません）"
+            else
+              KIND="外部テストにも回せる形"
+              NOTE="審査には出していません。外部テストのグループに足すと、テスターに届きます（その版の最初のビルドは、ベータ版の審査を待ちます）。App Store の版には手で紐づけないでください"
+            fi
+            echo "::notice::v${VERSION}（ビルド ${BUILD}）を TestFlight へ${KIND}で送りました。App Store Connect の処理（10 分〜1 時間）が終わると、iPhone の TestFlight アプリから入れられます（docs/release-flow.md の「TestFlight で実機に入れる」）。"
             {
-              echo "### TestFlight（社内テスト専用）"
+              echo "### TestFlight（${KIND}）"
               echo ""
               echo "- 版 ${VERSION}、ビルド ${BUILD}（ブランチ ${GITHUB_REF_NAME}、コミット ${GITHUB_SHA::7}）"
-              echo "- 審査には出していません（社内テスト専用のビルドは審査にも外部テストにも出せません）"
+              echo "- ${NOTE}"
               echo "- App Store Connect の処理が終わると、TestFlight アプリに現れます"
               echo "- iCloud は本番の環境（Production）を使います。スキーマを本番へ移してから確かめてください"
             } >> "$GITHUB_STEP_SUMMARY"
@@ -486,7 +513,7 @@ jobs:
     # ブランチに develop を足したので、Environment の設定だけでは main に絞れないため。この条件は走らせる
     # ブランチ側のこのファイルにあるので、develop で外されないことは develop の Ruleset に頼っている。
     # develop へのマージ（testflight）は下の条件のどれにも当たらず、このジョブは走らない（社内テスト専用のビルドは、
-    # そもそも審査に出せない）。
+    # そもそも審査に出せない。TESTFLIGHT_EXTERNAL=true で印を付けずに送ったビルドも、ここを通らないので審査には出ない）。
     # ここ（job の if）は Environment を解決する前に評価されるので、vars はリポジトリの
     # Variables しか読めない。ASC_AUTO_SUBMIT を Environment 側に置くと効かない。
     if: >-
