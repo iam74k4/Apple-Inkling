@@ -96,13 +96,42 @@ export function headersFor(push: Push, topic: string, now: number): Record<strin
   }
 }
 
-export class APNs implements PushSender {
+/** APNs の認証の JWT を渡すもの。 */
+export interface TokenSource {
+  token(now: number): Promise<string>;
+}
+
+/** JWT を作り直すまでの長さ。APNs は 20〜60 分ごとに作り直すよう求める。 */
+export const JWT_LIFETIME_MS = 50 * 60 * 1000;
+
+/**
+ * JWT を1つ作り、50 分使い回す。index.ts は、これを1つの Durable Object（TokenObject）に置き、全部の箱で同じ JWT を使う。
+ * 箱ごとに作ると、箱が眠って起きるたびに新しい JWT になり、APNs が 429 TooManyProviderTokenUpdates を返すおそれがあるため
+ * （同じ接続で 20 分より短い間隔で新しい JWT を使うと返る。Cloudflare が箱をまたいで接続を使い回すかは分からない。レビューの 4）。
+ */
+export class TokenCache implements TokenSource {
   private jwt?: { token: string; issuedAt: number };
 
+  constructor(private readonly config: Pick<APNsConfig, "keyId" | "teamId" | "privateKey">) {}
+
+  async token(now: number): Promise<string> {
+    return (await this.issued(now)).token;
+  }
+
+  /** いまの JWT と、作った時刻。 */
+  async issued(now: number): Promise<{ token: string; issuedAt: number }> {
+    if (this.jwt && now - this.jwt.issuedAt < JWT_LIFETIME_MS) return this.jwt;
+    this.jwt = { token: await signJWT(this.config, now), issuedAt: now };
+    return this.jwt;
+  }
+}
+
+export class APNs implements PushSender {
   constructor(
     private readonly config: APNsConfig,
     private readonly fetcher: typeof fetch = fetch,
     private readonly clock: () => number = Date.now,
+    private readonly tokens: TokenSource = new TokenCache(config),
   ) {}
 
   async send(push: Push): Promise<PushResult> {
@@ -110,7 +139,7 @@ export class APNs implements PushSender {
     const response = await this.fetcher(`https://${this.config.host}/3/device/${push.token}`, {
       method: "POST",
       headers: {
-        authorization: `bearer ${await this.token(now)}`,
+        authorization: `bearer ${await this.tokens.token(now)}`,
         "content-type": "application/json",
         ...headersFor(push, this.config.topic, now),
       },
@@ -126,13 +155,6 @@ export class APNs implements PushSender {
     return { status: response.status, reason };
   }
 
-  /** 認証の JWT（ES256）。APNs は 20〜60 分ごとに作り直すよう求めるので、50 分使い回す。 */
-  private async token(now: number): Promise<string> {
-    if (this.jwt && now - this.jwt.issuedAt < 50 * 60 * 1000) return this.jwt.token;
-    const token = await signJWT(this.config, now);
-    this.jwt = { token, issuedAt: now };
-    return token;
-  }
 }
 
 export async function signJWT(config: Pick<APNsConfig, "keyId" | "teamId" | "privateKey">, now: number): Promise<string> {

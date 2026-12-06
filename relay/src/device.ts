@@ -1,16 +1,18 @@
 // 送る人の鍵ごとの箱（Durable Object の中身。要件 T-15）。
 // App Attest の公開鍵とカウンタを持ち、頼みのたびにアサーションを確かめる。端末ごとの回数の上限もここで数える。
+// 箱に書くのは、確かめが通ったあとだけ（証明が通った登録、署名が通った頼み）。
+// 名乗っただけの鍵の ID で箱に書けると、だれでも相手の鍵の ID を名乗って上限を使い切らせ（相手の頼みが 429 になる）、
+// 箱と保存領域をいくらでも作れてしまうため（レビューの 1・5）。確かめの要らない窓口と、確かめに落ちた頼みは、
+// 窓口（router.ts）が IP ごとの上限で数える。
 
-import { AttestEnvironment, AttestError, verifyAssertion, verifyAttestation } from "./attest";
+import { AttestEnvironment, AttestError, StaleCounterError, verifyAssertion, verifyAttestation } from "./attest";
 import { equal, fromBase64, sha256, toBase64 } from "./bytes";
 import { logEvent } from "./log";
 import { Store } from "./inbox";
 
-/** 回数の上限：続けて 30 回まで、そのあとは 20 秒に1回ずつ戻る（1時間に 180 回ほど）。 */
+/** 回数の上限：続けて 30 回まで、そのあとは 20 秒に1回ずつ戻る（1時間に 180 回ほど）。署名が通った頼みだけを数える。 */
 export const BUCKET_SIZE = 30;
 export const REFILL_MS = 20_000;
-/** 一度だけの値（challenge）の有効な時間。 */
-export const CHALLENGE_MS = 5 * 60 * 1000;
 
 export interface DeviceConfig {
   appId: string;
@@ -28,21 +30,16 @@ interface KeyRecord {
   createdAt: number;
 }
 
-interface Challenge {
-  value: string;
-  expires: number;
-}
-
 interface Bucket {
   tokens: number;
   updatedAt: number;
 }
 
-export type RegisterResult = "registered" | "exists" | "conflict" | "invalid" | "no-challenge" | "dev-not-allowed" | "limited";
-export type AuthResult = "ok" | "unknown" | "invalid" | "limited";
+export type RegisterResult = "registered" | "exists" | "conflict" | "invalid" | "no-challenge" | "dev-not-allowed";
+/** stale は、署名は合っているがカウンタが進んでいない頼み（作り直して送り直せばよい。レビューの 8）。 */
+export type AuthResult = "ok" | "unknown" | "invalid" | "stale" | "limited";
 
 const KEY = "key";
-const CHALLENGE = "challenge";
 const BUCKET = "bucket";
 
 export class DeviceKeys {
@@ -53,31 +50,19 @@ export class DeviceKeys {
     private readonly log: typeof logEvent = logEvent,
   ) {}
 
-  /** 証明の前に渡す一度だけの値（POST /attest/challenge）。 */
-  async challenge(): Promise<string | null> {
-    if (!(await this.take())) return null;
-    const value = toBase64(crypto.getRandomValues(new Uint8Array(32)));
-    await this.store.put<Challenge>(CHALLENGE, { value, expires: this.clock() + CHALLENGE_MS });
-    return value;
-  }
-
   /**
    * 鍵を登録する（POST /attest）。
-   * App Attest の証明（attestation）か、開発用の中継だけで受け付けるソフトの鍵（devPublicKey）のどちらか。
+   * App Attest の証明（attestation と、窓口が確かめた challenge）か、開発用の中継だけで受け付けるソフトの鍵（devPublicKey）のどちらか。
    */
-  async register(keyId: string, attestation: Uint8Array | null, devPublicKey: Uint8Array | null): Promise<RegisterResult> {
-    if (!(await this.take())) return "limited";
+  async register(keyId: string, attestation: Uint8Array | null, challenge: Uint8Array | null, devPublicKey: Uint8Array | null): Promise<RegisterResult> {
     let publicKey: Uint8Array;
     let source: KeyRecord["source"];
     if (attestation) {
-      const challenge = await this.store.get<Challenge>(CHALLENGE);
-      if (!challenge || challenge.expires < this.clock()) return "no-challenge";
-      // 一度だけの値は、うまくいってもいかなくても使い切る。
-      await this.store.delete(CHALLENGE);
+      if (!challenge) return "no-challenge";
       try {
         publicKey = await verifyAttestation({
           attestation,
-          challenge: fromBase64(challenge.value),
+          challenge,
           keyId,
           appId: this.config.appId,
           environment: this.config.environment,
@@ -108,25 +93,26 @@ export class DeviceKeys {
     return "registered";
   }
 
-  /** 頼みのアサーションを確かめる。通ればカウンタを進める。 */
+  /** 頼みのアサーションを確かめる。通ればカウンタを進め、そのあとで回数の上限を数える。 */
   async authenticate(clientData: Uint8Array, assertion: Uint8Array): Promise<AuthResult> {
     const record = await this.store.get<KeyRecord>(KEY);
     if (!record) return "unknown";
-    if (!(await this.take())) return "limited";
+    let counter: number;
     try {
-      const counter = await verifyAssertion({
+      counter = await verifyAssertion({
         assertion,
         clientData,
         publicKey: fromBase64(record.publicKey),
         appId: this.config.appId,
         lastCounter: record.counter,
       });
-      await this.store.put<KeyRecord>(KEY, { ...record, counter });
-      return "ok";
     } catch (error) {
       this.log("assertion.invalid", { reason: error instanceof Error ? error.message : "unknown" });
-      return "invalid";
+      return error instanceof StaleCounterError ? "stale" : "invalid";
     }
+    await this.store.put<KeyRecord>(KEY, { ...record, counter });
+    // 上限を数えるのは、鍵の持ち主の頼みと分かってから（ほかの人が名乗っても減らない）。
+    return (await this.take()) ? "ok" : "limited";
   }
 
   /** 回数の上限から1回分を使う。使い切っていれば false。 */

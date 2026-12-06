@@ -10,6 +10,9 @@ export type AttestEnvironment = "development" | "production";
 
 export class AttestError extends Error {}
 
+/** 署名は合っているが、カウンタが前より進んでいない（使い回しか、同じ端末の頼みの届く順が入れ替わった）。 */
+export class StaleCounterError extends AttestError {}
+
 const AAGUID: Record<AttestEnvironment, Uint8Array> = {
   development: utf8("appattestdevelop"),
   production: concat(utf8("appattest"), new Uint8Array(7)),
@@ -108,7 +111,7 @@ export async function verifyAssertion(input: AssertionInput): Promise<number> {
 
   const data = parseAuthData(authData, false);
   if (!equal(data.rpIdHash, await sha256(utf8(input.appId)))) throw new AttestError("アプリが違います");
-  if (data.counter <= input.lastCounter) throw new AttestError("カウンタが進んでいません");
+  if (data.counter <= input.lastCounter) throw new StaleCounterError("カウンタが進んでいません");
   return data.counter;
 }
 
