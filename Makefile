@@ -8,6 +8,7 @@
 #     make build-tests          アプリのテスト（InklingTests）をビルドする（動かさない。CI と同じ経路）
 #     make test                 アプリのテストをシミュレータで動かす（TEST_DESTINATION で宛先を変えられる）
 #     make ci                   CI（build.yml）と同じ 4 つ（build / test / check-version / 署名なしの archive）
+#     make relay-test           中継（relay/）の型の確かめと単体のテスト（Node.js が要る。docs/relay.md）
 #     make open                 生成して Xcode で開く
 #     make clean                生成物とビルドの残りを消す
 #
@@ -53,7 +54,7 @@ SIM_SIGNING := CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=
 # 例: make test TEST_DESTINATION='platform=iOS Simulator,name=iPhone 18 Pro'
 TEST_DESTINATION ?= $(shell ./scripts/pick-simulator.sh)
 
-.PHONY: all generate build build-tests test ci open clean check-xcodegen
+.PHONY: all generate build build-tests test ci relay-test open clean check-xcodegen
 
 all: build
 
@@ -119,6 +120,12 @@ ci:
 	$(MAKE) test
 	$(MAKE) check-version
 	$(MAKE) archive ARCHIVE_SIGNING=NO BUILD_NUMBER=99999
+
+# 中継（Cloudflare Workers。relay/）の型の確かめと単体のテスト（要件 T-14〜T-17・T-38）。
+# CI（build.yml）はまだ動かさないので、ci には入れない（ワークフローを変えるときに足す）。
+relay-test:
+	@command -v npm >/dev/null 2>&1 || { echo "error: npm が見つかりません。Node.js を入れてください。"; exit 1; }
+	cd relay && npm ci && npm run check
 
 open: generate
 	open $(PROJECT)
