@@ -15,8 +15,9 @@
 
 > **現状（2026-12-06）:** develop へのマージ → TestFlight は通っている（ビルド 103・201。署名ありのアーカイブと、
 > 送る前のエンタイトルメントの照合も通った）。外部テストのグループ「ふたり」には、ビルド 201 を手で足して
-> ベータ版 App Review に出した。まだ一度も通していないのは、main へのマージ → App Store の審査（submit ジョブ）、
-> 配信後の tag-release、外部テストへ配る beta-distribute ジョブ（Variable `TESTFLIGHT_EXTERNAL_GROUP` を入れてから走る）。
+> ベータ版 App Review に出し、通った。`asc.py beta-distribute` は、手元からビルド 201 に流して、出し済みの道
+> （何も書き換えない）が通るのを確かめた。まだ一度も通していないのは、main へのマージ → App Store の審査
+> （submit ジョブ）、配信後の tag-release、CI の beta-distribute ジョブ（次の develop へのマージで走る）。
 
 ---
 
