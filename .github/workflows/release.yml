@@ -444,7 +444,8 @@ jobs:
       # aps-environment）がすべて載っているかと、release.mk の RELEASE_ENTITLEMENT_VALUES の値（aps-environment が
       # production に替わっているか、コンテナが iCloud.<Bundle ID> かなど）。
       #
-      # 照合は、いまは警告だけにする（RELEASE_ENTITLEMENTS_CHECK=warn）。この経路はまだ一度も通していない。
+      # 照合は、いまは警告だけにする（RELEASE_ENTITLEMENTS_CHECK=warn）。この経路を通す前に入れた歯止め
+      # （develop の実行ではビルド 103・201 で照合が通った）。
       # 経路のどこかが食い違っていたときに止めると、develop へマージするたびに TestFlight が止まる。抜けは run の
       # Annotations に警告として残る。所有者が mode=export を走らせ、照合が通る（下の「書き出すだけ」は止める扱い）
       # ことを確かめたら、warn を外して止まるようにする（docs/release-flow.md の「署名ありのアーカイブ」）。

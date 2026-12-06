@@ -78,8 +78,8 @@ RELEASE_ENTITLEMENTS ?= \
 # 照合で抜けが見つかったときの扱い。error（既定）は止め、warn は警告を出して続ける。
 #
 # release.yml の送る前の照合は、いまは warn を渡している。署名ありのアーカイブ（証明書を取り込んで
-# ARCHIVE_SIGNING=YES）の経路を、このリポジトリではまだ一度も通していない。error にすると、経路のどこかが
-# 食い違っていたときに、develop へマージするたびに TestFlight が止まる。所有者が mode=export を走らせ、
+# ARCHIVE_SIGNING=YES）の経路を通す前に入れた歯止め（develop の実行ではビルド 103・201 で照合が通った）。error にすると、
+# 経路のどこかが食い違っていたときに、develop へマージするたびに TestFlight が止まる。所有者が mode=export を走らせ、
 # 照合が通ることを確かめたら、warn を外して error に戻す（docs/release-flow.md の「署名ありのアーカイブ」）。
 RELEASE_ENTITLEMENTS_CHECK ?= error
 
