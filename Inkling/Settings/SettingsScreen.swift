@@ -1,12 +1,14 @@
 import SwiftUI
 import WidgetKit
 
-/// 設定。あなたの名前とふたりで使う（要件 G-1）、朝の時刻（要件 F-21）、ロック中は隠す（要件 D-6）、
+/// 設定。あなたの名前とふたりで使う（要件 G-1）、朝の時刻（要件 F-21）、通知（要件 F-4）、ロック中は隠す（要件 D-6）、
 /// ウィジェットの遅れの一言（要件 F-14）、自分の絵をまとめて消す・問い合わせ（要件 F-9）。
 struct SettingsScreen: View {
     @Environment(AppModel.self) private var app
     @State private var hideWhenLocked = SharedStore.settings().hideWhenLocked
     @State private var confirmingDeleteAll = false
+    /// iOS の設定で通知が許されているか。許されていなければ、設定への道を出す。
+    @State private var notificationsAllowed = true
     /// まとめて消している間。押せなくして、くるくるを出す。
     @State private var deleting = false
     @Environment(\.dismiss) private var dismiss
@@ -40,6 +42,24 @@ struct SettingsScreen: View {
                             Label("朝の時刻", systemImage: "sunrise")
                         }
                     }
+                }
+
+                // 届いたら知らせる（要件 F-4）。中継につながるビルドで、ふたりのときだけ出す。
+                if app.couple?.isPaired == true, RelayConfig.baseURL != nil {
+                    Section {
+                        Toggle(isOn: $app.notificationsOn) {
+                            Label("通知", systemImage: "bell")
+                        }
+                        // iOS の設定で通知を切っているときだけ、理由と行き先を出す（要件 D-8）。
+                        if app.notificationsOn, !notificationsAllowed {
+                            Button("設定で通知を許可", systemImage: "gear") {
+                                if let url = URL(string: UIApplication.openNotificationSettingsURLString) {
+                                    UIApplication.shared.open(url)
+                                }
+                            }
+                        }
+                    }
+                    .task { notificationsAllowed = await NotificationPermission.isAllowed() }
                 }
 
                 Section {

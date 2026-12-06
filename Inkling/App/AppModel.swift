@@ -38,6 +38,16 @@ final class AppModel {
         didSet { UserDefaults.standard.set(morningMinutes, forKey: Self.morningKey) }
     }
 
+    /// 相手の一枚が届いたら通知する（要件 F-4）。既定はオン。切ると、中継は通知を出さずにウィジェットだけを変える。
+    var notificationsOn: Bool {
+        didSet {
+            UserDefaults.standard.set(notificationsOn, forKey: NotificationPermission.isOnKey)
+            Task { await NotificationPermission.refreshAlerts() }
+        }
+    }
+    /// 通知の許可を、このアプリを開いている間にもう聞いたか。
+    @ObservationIgnored private var askedNotifications = false
+
     private static let selectedKey = "selectedGroupID"
     private static let nameKey = "displayName"
     private static let morningKey = "morningMinutes"
@@ -47,6 +57,7 @@ final class AppModel {
         selectedGroupID = defaults.string(forKey: Self.selectedKey).flatMap(UUID.init(uuidString:)) ?? DoodleGroup.solo.id
         displayName = defaults.string(forKey: Self.nameKey) ?? ""
         morningMinutes = defaults.object(forKey: Self.morningKey) as? Int ?? NoteTime.defaultMorningMinutes
+        notificationsOn = NotificationPermission.isOn
         groups = GroupStore.standard?.load() ?? []
         reactions = ReactionStore.standard?.all() ?? []
     }
@@ -109,6 +120,11 @@ final class AppModel {
         // 知らせと、うまくいかなかった理由の両方があれば、両方を出す（片方だけ出して、もう片方を消さないように）。
         let messages = [snapshot.notice, snapshot.lastError].compactMap { $0 }
         notice = messages.isEmpty ? nil : messages.joined(separator: "\n")
+        // 相手とつながったら、通知を出してよいかを一度だけ聞く（要件 F-4。まだ聞いていなければ）。
+        if !askedNotifications, groups.contains(where: \.isPaired), !AppEnvironment.isRunningTests {
+            askedNotifications = true
+            Task { await NotificationPermission.requestIfNeeded() }
+        }
         if cloudGroup(id: selectedGroupID)?.isPaired != true {
             // 相手が初めて参加したら、宛先をふたりに切り替える。
             if let newlyPaired = groups.first(where: { $0.isPaired && !wasPaired.contains($0.id) }) {

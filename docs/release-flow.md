@@ -100,6 +100,7 @@ export の段階で Xcode が用意する（自動署名 + クラウド管理の
 |---|---|---|
 | **アプリの Bundle ID** | Certificates, Identifiers & Profiles → Identifiers | `com.iam74k4.Inkling`（Explicit）。**iCloud**（CloudKit。コンテナ `iCloud.com.iam74k4.Inkling`）・**Push Notifications**・**App Groups**（`group.com.iam74k4.Inkling`）をオンにする |
 | **ウィジェットの Bundle ID** | 同じ | `com.iam74k4.Inkling.Widgets`（Explicit）。アプリと同じ **iCloud**（同じコンテナ。♡ のボタンが iCloud に直に書く）・**Push Notifications**（ウィジェットのプッシュ）・**App Groups**（同じグループ）をオンにする |
+| **通知サービス拡張の Bundle ID** | 同じ | `com.iam74k4.Inkling.Notifications`（Explicit）。アプリと同じ **iCloud**（同じコンテナ。届いた一枚を iCloud から取る）・**App Groups**（同じグループ）をオンにする。Push Notifications は要らない。2026-12-06 に足した（docs/relay.md） |
 | **アプリレコード** | App Store Connect → アプリ → **+** → 新規 App | プラットフォーム iOS、プライマリ言語は日本語、Bundle ID は上のもの、SKU は任意（例 `inkling-ios`）。名前は要件 S-1（商標）を調べてから |
 | **端末の登録（1 台以上）** | Certificates, Identifiers & Profiles → Devices | アーカイブは開発用のプロファイルで署名するので、チームに登録した端末が 1 台も無いとプロファイルを作れない |
 | **開発用の証明書（.p12）** | Xcode → 設定 → Accounts → Manage Certificates… | 書き出し方は「[署名ありのアーカイブ](#署名ありのアーカイブ)」 |

@@ -71,9 +71,11 @@ ARCHIVE_KEYCHAIN ?=
 # 書き出したものと、照らし合わせるエンタイトルメントのファイル（project.yml の entitlements.path）の組。
 # 「.ipa の中の .app からの場所:ファイル」で書く（空の場所はアプリそのもの）。make export-ipa が、ここのキーが
 # すべて載っているかを照合する。ウィジェットも見るのは、♡ のボタンが iCloud に直に書き、App Group から絵を読むため。
+# 通知サービス拡張も見るのは、届いた一枚を iCloud から取り、App Group に置くため（要件 T-9）。
 RELEASE_ENTITLEMENTS ?= \
 	:Inkling/Inkling.entitlements \
-	PlugIns/InklingWidgets.appex:InklingWidgets/InklingWidgets.entitlements
+	PlugIns/InklingWidgets.appex:InklingWidgets/InklingWidgets.entitlements \
+	PlugIns/InklingNotifications.appex:InklingNotifications/InklingNotifications.entitlements
 
 # 照合で抜けが見つかったときの扱い。error（既定）は止め、warn は警告を出して続ける。
 #
@@ -85,7 +87,8 @@ RELEASE_ENTITLEMENTS_CHECK ?= error
 
 # 書き出したもの（アプリとウィジェット）に載っているべきエンタイトルメントの値（キー=値）。make export-ipa が、
 # 上のキーが載っているかに加えて、ここの値になっているかを照合する（食い違いの扱いは RELEASE_ENTITLEMENTS_CHECK と同じ）。
-# 値が配列のキーは、その値を含んでいれば通る。@APP_ID@ は、書き出したアプリの CFBundleIdentifier に置き換える
+# 値が配列のキーは、その値を含んでいれば通る。照らし合わせるエンタイトルメントのファイルに無いキーは見ない
+# （通知サービス拡張はプッシュを受けないので aps-environment を持たない）。@APP_ID@ は、書き出したアプリの CFBundleIdentifier に置き換える
 # （ウィジェットもアプリの ID から作ったコンテナとグループを使う）。
 #
 # - aps-environment: ウィジェットのプッシュと、iCloud の変更の知らせ（CKSyncEngine）。エンタイトルメントのファイルは
@@ -153,6 +156,37 @@ RELEASE_WIDGET_CHECK = \
 		fi; \
 	done; \
 	echo "OK: ウィジェットの拡張が入っています（版とビルド番号はアプリと同じ）。"
+
+# アーカイブのアプリに通知サービス拡張（InklingNotifications.appex）が入っていて、版とビルド番号がアプリと同じことと、
+# 開発用のソフトの鍵（Inkling/Relay/RelayClient.swift の DevSigner。要件 T-15）が提出物に入っていないことを確かめるシェルの文
+# （archive のレシピで使う）。DevSigner は #if DEBUG の中にだけあるので、Release のアプリに印の文字列があれば、
+# 誰かが条件を外したということ。本番の中継は開発用の鍵を受け付けないが、提出物には抜け道の作りごと入れない。
+RELEASE_NOTIFICATIONS_CHECK = \
+	app=$$(/usr/libexec/PlistBuddy -c "Print :ApplicationProperties:ApplicationPath" "$(RELEASE_ARCHIVE)/Info.plist" 2>/dev/null); \
+	appdir="$(RELEASE_ARCHIVE)/Products/$$app"; \
+	plist="$$appdir/PlugIns/InklingNotifications.appex/Info.plist"; \
+	if [ ! -f "$$plist" ]; then \
+		echo "error: アプリに通知サービス拡張（PlugIns/InklingNotifications.appex）が入っていません。project.yml のアプリの dependencies に InklingNotifications があるかを確かめてください。"; \
+		exit 1; \
+	fi; \
+	point=$$(/usr/libexec/PlistBuddy -c "Print :NSExtension:NSExtensionPointIdentifier" "$$plist" 2>/dev/null); \
+	if [ "$$point" != com.apple.usernotifications.service ]; then \
+		echo "error: 通知サービス拡張の NSExtensionPointIdentifier が com.apple.usernotifications.service ではありません（いま: $$point）。InklingNotifications/Info.plist を確かめてください。"; \
+		exit 1; \
+	fi; \
+	for key in CFBundleShortVersionString CFBundleVersion; do \
+		a=$$(/usr/libexec/PlistBuddy -c "Print :$$key" "$$appdir/Info.plist" 2>/dev/null); \
+		n=$$(/usr/libexec/PlistBuddy -c "Print :$$key" "$$plist" 2>/dev/null); \
+		if [ "$$a" != "$$n" ]; then \
+			echo "error: 通知サービス拡張の $$key（$$n）がアプリ（$$a）と違います。拡張も Config/Base.xcconfig の MARKETING_VERSION と CURRENT_PROJECT_VERSION を使っているかを確かめてください。"; \
+			exit 1; \
+		fi; \
+	done; \
+	if find "$$appdir" -type f -perm -u+x -exec strings -a {} \; 2>/dev/null | grep -Fq INKLING-DEV-SOFTWARE-KEY; then \
+		echo "error: 提出用のアプリに開発用のソフトの鍵（DevSigner）が入っています。Inkling/Relay/RelayClient.swift の DevSigner が DEBUG の条件の中にあるかを確かめてください（要件 T-15）。"; \
+		exit 1; \
+	fi; \
+	echo "OK: 通知サービス拡張が入っています（版とビルド番号はアプリと同じ）。開発用のソフトの鍵は入っていません。"
 
 # 3 つとも揃っているときだけ API キーの認証フラグを付ける。
 RELEASE_AUTH = $(if $(and $(ASC_API_KEY_ID),$(ASC_API_ISSUER_ID),$(ASC_API_KEY_PATH)),-authenticationKeyPath "$(ASC_API_KEY_PATH)" -authenticationKeyID "$(ASC_API_KEY_ID)" -authenticationKeyIssuerID "$(ASC_API_ISSUER_ID)")
@@ -268,6 +302,8 @@ archive: release-args check-version release-auth generate
 	@$(RELEASE_INFO_PLIST_CHECK)
 	@# ウィジェットの拡張が入っていて、版とビルド番号がアプリと同じかを確かめる。
 	@$(RELEASE_WIDGET_CHECK)
+	@# 通知サービス拡張が入っていて、開発用のソフトの鍵が入っていないかを確かめる（要件 T-9・T-15）。
+	@$(RELEASE_NOTIFICATIONS_CHECK)
 
 # 送信せずに .ipa を書き出す。署名（クラウド管理の配布証明書）と API キーの権限が
 # 足りているかを、App Store Connect に何も残さずに確かめられる。
@@ -341,6 +377,7 @@ export-ipa: release-auth
 		wrong=""; \
 		for value in $(RELEASE_ENTITLEMENT_VALUES); do \
 			key=$${value%%=*}; \
+			/usr/libexec/PlistBuddy -c "Print :$$key" "$$file" >/dev/null 2>&1 || continue; \
 			expected=$$(printf '%s' "$${value#*=}" | sed "s/@APP_ID@/$$app_id/"); \
 			actual=$$(/usr/libexec/PlistBuddy -c "Print :$$key" "$$tmp/entitlements.plist" 2>/dev/null | sed 's/^ *//'); \
 			printf '%s\n' "$$actual" | grep -Fqx -- "$$expected" || wrong="$$wrong $$key=$$expected"; \
