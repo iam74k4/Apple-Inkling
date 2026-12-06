@@ -6,6 +6,10 @@
 	<string>$(APP_GROUP_ID)</string>
 	<key>InklingCloudContainer</key>
 	<string>$(CLOUDKIT_CONTAINER_ID)</string>
+	<key>InklingRelayHost</key>
+	<string>$(RELAY_HOST)</string>
+	<key>InklingAppAttestAppID</key>
+	<string>$(APP_ATTEST_APP_ID)</string>
 	<key>CKSharingSupported</key>
 	<true/>
 	<key>UIBackgroundModes</key>

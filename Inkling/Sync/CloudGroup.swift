@@ -27,6 +27,10 @@ struct CloudGroup: Codable, Identifiable, Hashable, Sendable {
         /// 朝の時刻（0 時からの分）と端末のタイムゾーン（要件 F-21）。前の版の端末には無い。
         var morningMinutes: Int? = nil
         var timeZone: String? = nil
+        /// 中継の宛先（その人の端末の App Attest の鍵の ID）と、どちらの中継か（要件 T-3・T-24）。前の版の端末には無い。
+        /// 最初の版は iPhone だけなので、いちばん新しく書いた端末の鍵だけを持つ。
+        var relayKeyID: String? = nil
+        var relayEnvironment: String? = nil
     }
 
     init(id: UUID, kind: GroupKind, ownerName: String, createdAt: Date) {
@@ -75,6 +79,14 @@ struct CloudGroup: Codable, Identifiable, Hashable, Sendable {
         let partner = partner(me: me)
         let timeZone = partner?.timeZone.flatMap(TimeZone.init(identifier:)) ?? .current
         return NoteTime.nextMorning(after: now, minutes: partner?.morningMinutes ?? NoteTime.defaultMorningMinutes, in: timeZone)
+    }
+
+    /// 知らせを送る相手の鍵の ID（自分でないメンバーで、同じ中継につないでいる人）。要件 T-7・T-31。
+    func relayKeys(me: String?, environment: String) -> [String] {
+        guard let me, isPaired else { return [] }
+        return members
+            .filter { $0.id != me && $0.relayEnvironment == environment }
+            .compactMap(\.relayKeyID)
     }
 
     mutating func upsert(_ member: Member) {

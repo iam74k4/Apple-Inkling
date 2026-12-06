@@ -3,6 +3,7 @@ import Foundation
 
 /// ウィジェットが iCloud に直に読み書きするための手がかり（App Group の cloud-context.json。アプリが書く）。
 /// ♡ のボタンが返事を書くのと（要件 F-5・T-13）、時刻が来た一枚が取り消されていないかを確かめるのに使う（要件 F-21・T-38）。
+/// 通知サービス拡張も、届いた知らせの記録を取りに行くのと、通知の文に相手の名前を書くのに使う（要件 T-8・T-9）。
 struct CloudContext: Codable, Sendable, Equatable {
     /// 自分の iCloud のユーザーの記録の名前。
     var me: String?
@@ -14,6 +15,9 @@ struct CloudContext: Codable, Sendable, Equatable {
         var zoneName: String
         /// ゾーンの持ち主。自分が作ったゾーンなら CKCurrentUserDefaultName（自分のデータベースにある）。
         var ownerName: String
+        /// メンバーの iCloud のユーザーの記録の名前 → 名前。通知サービス拡張が、返事の通知に名前を書くのに使う。
+        /// 前の版の写しには無い。
+        var names: [String: String]? = nil
 
         var zoneID: CKRecordZone.ID {
             CKRecordZone.ID(zoneName: zoneName, ownerName: ownerName)

@@ -28,6 +28,7 @@ targets:
       - path: Shared
     dependencies:
       - target: InklingWidgets
+      - target: InklingNotifications
     scheme:
       testTargets:
         - InklingTests
@@ -91,6 +92,39 @@ targets:
         PRODUCT_NAME: InklingWidgets
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_FILE: InklingWidgets/Info.plist
+        INFOPLIST_KEY_CFBundleDisplayName: Inkling
+        LOCALIZATION_PREFERS_STRING_CATALOGS: YES
+        SWIFT_EMIT_LOC_STRINGS: YES
+        SKIP_INSTALL: YES
+
+  # 通知サービス拡張（要件 T-9）。中継から届いた通知を出す前に、iCloud から一枚を取り、名前と小さな絵を付け、ウィジェットを描き直させる。
+  InklingNotifications:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: InklingNotifications
+        excludes:
+          - "Info.plist"
+      - path: InklingNotifications/Info.plist
+        buildPhase: none
+      - path: Shared
+    # application-groups: 届いた一枚をウィジェットに渡し、つながっているグループ（cloud-context.json）を読む。
+    # icloud: 届いた知らせの記録1つを iCloud から直に取る。同期の控えは開かない（要件 T-26）。
+    entitlements:
+      path: InklingNotifications/InklingNotifications.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - $(APP_GROUP_ID)
+        com.apple.developer.icloud-container-identifiers:
+          - $(CLOUDKIT_CONTAINER_ID)
+        com.apple.developer.icloud-services:
+          - CloudKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(APP_BUNDLE_ID).Notifications
+        PRODUCT_NAME: InklingNotifications
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: InklingNotifications/Info.plist
         INFOPLIST_KEY_CFBundleDisplayName: Inkling
         LOCALIZATION_PREFERS_STRING_CATALOGS: YES
         SWIFT_EMIT_LOC_STRINGS: YES

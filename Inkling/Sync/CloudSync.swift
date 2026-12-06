@@ -28,12 +28,15 @@ struct CloudSnapshot: Sendable {
 }
 
 /// 名前と、置いているウィジェットの寸法と、朝の時刻。相手に Device の記録で渡す（要件 T-3・D-2・F-21）。
-/// 朝の時刻とタイムゾーンは後から足したので、前の形の控えには無い。
+/// 朝の時刻とタイムゾーン、中継の宛先は後から足したので、前の形の控えには無い。
 struct CloudProfile: Codable, Sendable, Equatable {
     var name: String
     var widgetSizes: [String: WidgetSizeRecord]
     var morningMinutes: Int?
     var timeZone: String?
+    /// 中継の宛先（この端末の App Attest の鍵の ID）と、どちらの中継か（要件 T-3・T-24）。CloudSync が足す。
+    var relayKeyID: String? = nil
+    var relayEnvironment: String? = nil
 }
 
 enum CloudSyncError: LocalizedError {
@@ -92,10 +95,17 @@ actor CloudSync: CKSyncEngineDelegate {
     private var leaving: Set<String> = []
     /// ウィジェットの ♡ ボタンに最後に渡した手がかり。変わったときだけ書く。
     private var savedContext: CloudContext?
+    /// この端末の中継の宛先（App Attest の鍵の ID。要件 T-3）。Device の記録に載せて相手に渡す。
+    private var relayKeyID: String?
+    /// 中継に最後に渡した「受け取ってよい相手」（要件 T-31）。変わったときだけ渡す。
+    private var relayAllowed: [String]?
+    /// 中継への受け取る側の登録を、順に渡すための最後の頼み。
+    private var relayAllowedTask: Task<Void, Never>?
 
     private static let meKey = "cloudUserRecordName"
     private static let deviceKey = "cloudDeviceID"
     private static let profileKey = "cloudProfile"
+    private static let relayKeyKey = "cloudRelayKeyID"
 
     init() {
         if let identifier = Bundle.main.object(forInfoDictionaryKey: "InklingCloudContainer") as? String,
@@ -117,6 +127,7 @@ actor CloudSync: CKSyncEngineDelegate {
             defaults.set(deviceID.uuidString, forKey: Self.deviceKey)
         }
         me = defaults.string(forKey: Self.meKey)
+        relayKeyID = defaults.string(forKey: Self.relayKeyKey)
         profile = defaults.data(forKey: Self.profileKey).flatMap { try? JSONDecoder().decode(CloudProfile.self, from: $0) }
             ?? CloudProfile(name: "", widgetSizes: [:])
         for group in GroupStore.standard?.load() ?? [] {
@@ -149,6 +160,7 @@ actor CloudSync: CKSyncEngineDelegate {
         ))
         await refreshAccount()
         await takeReactionOutbox()
+        syncRelayAllowed()
     }
 
     /// アプリが前に出たとき・知らせが届いたときに、待たずに取りに行く（要件 R-1・R-5）。
@@ -181,8 +193,32 @@ actor CloudSync: CKSyncEngineDelegate {
         lastError = nil
     }
 
+    /// 中継の宛先（この端末の鍵の ID）を受け取り、変わっていれば各グループの Device に書く（要件 T-3）。
+    func setRelayKey(_ keyID: String?) {
+        guard let keyID, keyID != relayKeyID else { return }
+        relayKeyID = keyID
+        UserDefaults.standard.set(keyID, forKey: Self.relayKeyKey)
+        enqueueDevices()
+        Task { [self] in await sendAllNow() }
+    }
+
+    /// 相手の Device に書く中身（名前・寸法・朝の時刻と、中継の宛先）。
+    private var writtenProfile: CloudProfile {
+        var written = profile
+        written.relayKeyID = relayKeyID
+        written.relayEnvironment = relayKeyID == nil ? nil : RelayConfig.environment
+        return written
+    }
+
+    private func sendAllNow() async {
+        for engine in [privateEngine, sharedEngine].compactMap({ $0 }) { await sendNow(engine) }
+    }
+
     /// 名前とウィジェットの寸法を受け取り、変わっていれば各グループの Device に書く。
     func updateProfile(_ newProfile: CloudProfile) {
+        var newProfile = newProfile
+        newProfile.relayKeyID = nil
+        newProfile.relayEnvironment = nil
         guard newProfile != profile else { return }
         profile = newProfile
         if let data = try? JSONEncoder().encode(newProfile) {
@@ -202,6 +238,13 @@ actor CloudSync: CKSyncEngineDelegate {
             notify()
         }
         engine.state.add(pendingRecordZoneChanges: [.saveRecord(CloudRecords.doodleRecordID(doodle.id, in: group.zoneID))])
+        // iCloud への保存と同時に、中継に知らせを頼む（要件 R-5・T-7）。時刻を決めた一枚は、その時刻まで中継に預ける（要件 T-38）。
+        let keys = relayKeys(for: group)
+        if let deliverAt = doodle.meta.deliverAt, doodle.meta.isWaiting(at: .now) {
+            Task { await RelayClient.shared.schedule(groupID: group.id, record: doodle.id.uuidString, at: deliverAt, to: keys) }
+        } else {
+            Task { await RelayClient.shared.notify(.post, groupID: group.id, record: doodle.id.uuidString, to: keys) }
+        }
         await sendNow(engine)
     }
 
@@ -211,22 +254,42 @@ actor CloudSync: CKSyncEngineDelegate {
         guard let group = group(id: doodle.meta.groupID), let engine = engine(for: group) else { return }
         enqueueDeletion(of: doodle, in: group, engine: engine)
         changed()
+        relayDeletion(of: [doodle], in: group)
         await sendNow(engine)
+    }
+
+    /// 取り消しを相手に知らせる（通知は出さず、相手のアプリを起こしてウィジェットを直させる。要件 F-8・T-7）。
+    /// まだ届いていない一枚は、中継の予約も消す（要件 T-38）。まとめて消したときは、知らせは1つにまとめる（中継も 30 秒でまとめる）。
+    private func relayDeletion(of doodles: [StoredDoodle], in group: CloudGroup) {
+        let keys = relayKeys(for: group)
+        guard let last = doodles.last, !keys.isEmpty else { return }
+        let waiting = doodles.filter { $0.meta.isWaiting(at: .now) }.map(\.id)
+        Task {
+            for id in waiting {
+                await RelayClient.shared.unschedule(groupID: group.id, record: id.uuidString, to: keys)
+            }
+            await RelayClient.shared.notify(.delete, groupID: group.id, record: last.id.uuidString, to: keys)
+        }
     }
 
     /// 自分の絵をまとめて消す（要件 F-9）。ひとり使いの絵はこの端末から、ふたりの絵は iCloud からも消える（相手の画面からも消える）。
     func deleteAllMine() async {
         if started, me == nil { await refreshAccount() }
         var touched: [CKSyncEngine] = []
+        var removed: [UUID: [StoredDoodle]] = [:]
         for doodle in (history?.all() ?? []) where doodle.meta.isMine(me: me) {
             try? history?.remove(doodle.id)
             failed?.remove(doodle.id)
             if let group = group(id: doodle.meta.groupID), let engine = engine(for: group) {
                 enqueueDeletion(of: doodle, in: group, engine: engine)
+                removed[group.id, default: []].append(doodle)
                 if !touched.contains(where: { $0 === engine }) { touched.append(engine) }
             }
         }
         changed()
+        for (groupID, doodles) in removed {
+            if let group = group(id: groupID) { relayDeletion(of: doodles, in: group) }
+        }
         for engine in touched { await sendNow(engine) }
     }
 
@@ -248,6 +311,11 @@ actor CloudSync: CKSyncEngineDelegate {
         let reaction = StoredReaction(doodleID: doodle.id, kind: kind, fromID: me, groupID: group.id, createdAt: .now)
         apply(ReactionChange(reaction: reaction, added: on, at: .now, sent: false), in: group, engine: engine)
         reactionsChanged(for: [doodle.id])
+        // 付けたときだけ知らせる（外したことは、iCloud の知らせで遅れて伝わればよい。要件 T-7）。
+        if on {
+            let keys = relayKeys(for: group)
+            Task { await RelayClient.shared.notify(.stamp, groupID: group.id, record: reaction.id, to: keys) }
+        }
         await sendNow(engine)
     }
 
@@ -265,6 +333,12 @@ actor CloudSync: CKSyncEngineDelegate {
             guard change.reaction.fromID == me, let group = group(id: change.reaction.groupID), let engine = engine(for: group) else { continue }
             apply(change, in: group, engine: engine)
             doodleIDs.insert(change.reaction.doodleID)
+            // ウィジェットの ♡ は、アプリが次に動いたこのときに知らせる（ウィジェットは中継の鍵を使えないため）。
+            if change.added {
+                let keys = relayKeys(for: group)
+                let record = change.reaction.id
+                Task { await RelayClient.shared.notify(.stamp, groupID: group.id, record: record, to: keys) }
+            }
             if !touched.contains(where: { $0 === engine }) { touched.append(engine) }
         }
         reactionsChanged(for: doodleIDs)
@@ -457,6 +531,9 @@ actor CloudSync: CKSyncEngineDelegate {
         } catch {
             throw Self.friendly(error)
         }
+        // iCloud から消し終えてから、相手に解除を知らせる（相手のアプリが起きて取りに行ったときに、もう消えているように。要件 T-7）。
+        // 知らせを待ってから、受け取る側の登録を取り消す（removeGroup → 受け取ってよい相手が減る。要件 T-31）。
+        await RelayClient.shared.notify(.unpair, groupID: group.id, record: "", to: relayKeys(for: group))
         removeGroup(group.zoneName, notice: nil)
     }
 
@@ -618,7 +695,10 @@ actor CloudSync: CKSyncEngineDelegate {
                 if let member = CloudRecords.member(from: record), var group = groups[zoneName] {
                     group.upsert(member)
                     groups[zoneName] = group
-                    savedProfiles[zoneName] = CloudProfile(name: member.name, widgetSizes: member.widgetSizes, morningMinutes: member.morningMinutes, timeZone: member.timeZone)
+                    savedProfiles[zoneName] = CloudProfile(
+                        name: member.name, widgetSizes: member.widgetSizes, morningMinutes: member.morningMinutes, timeZone: member.timeZone,
+                        relayKeyID: member.relayKeyID, relayEnvironment: member.relayEnvironment
+                    )
                 }
             } else if record.recordType == CloudRecords.doodleType, let group = groups[zoneName],
                       let id = CloudRecords.doodleID(of: record.recordID) {
@@ -698,7 +778,8 @@ actor CloudSync: CKSyncEngineDelegate {
                 ?? CKRecord(recordType: CloudRecords.deviceType, recordID: recordID)
             CloudRecords.fill(record, with: CloudRecords.DeviceInfo(
                 memberID: me, name: profile.name, widgetSizes: profile.widgetSizes, updatedAt: .now,
-                morningMinutes: profile.morningMinutes, timeZone: profile.timeZone
+                morningMinutes: profile.morningMinutes, timeZone: profile.timeZone,
+                relayKeyID: writtenProfile.relayKeyID, relayEnvironment: writtenProfile.relayEnvironment
             ))
             return record
         }
@@ -726,7 +807,7 @@ actor CloudSync: CKSyncEngineDelegate {
     }
 
     private func enqueueDevice(for group: CloudGroup) {
-        guard me != nil, !profile.name.isEmpty, savedProfiles[group.zoneName] != profile, let engine = engine(for: group) else { return }
+        guard me != nil, !profile.name.isEmpty, savedProfiles[group.zoneName] != writtenProfile, let engine = engine(for: group) else { return }
         engine.state.add(pendingRecordZoneChanges: [.saveRecord(CloudRecords.deviceRecordID(deviceID, in: group.zoneID))])
     }
 
@@ -853,6 +934,28 @@ actor CloudSync: CKSyncEngineDelegate {
     private func saveGroups() {
         try? groupStore?.save(groups.values.sorted { $0.createdAt < $1.createdAt })
         saveCloudContext()
+        syncRelayAllowed()
+    }
+
+    // MARK: 中継（要件 T-7・T-31）
+
+    /// 知らせを送る相手の鍵の ID（そのグループの、同じ中継につないでいる相手の端末）。
+    private func relayKeys(for group: CloudGroup) -> [String] {
+        group.relayKeys(me: me, environment: RelayConfig.environment)
+    }
+
+    /// 「この相手からだけ受け取る」を中継に渡す。つながったときに登録し、解除で取り消す（要件 T-31）。
+    /// 自分が誰か分からないうちは渡さない（相手を見分けられず、登録を消してしまわないように）。
+    private func syncRelayAllowed() {
+        guard me != nil || groups.isEmpty else { return }
+        let keys = Array(Set(groups.values.flatMap { relayKeys(for: $0) })).sorted()
+        guard keys != relayAllowed else { return }
+        relayAllowed = keys
+        let previous = relayAllowedTask
+        relayAllowedTask = Task {
+            await previous?.value
+            await RelayClient.shared.setAllowed(keys)
+        }
     }
 
     /// ウィジェットの ♡ ボタンが iCloud に直に書くための手がかりを App Group に置く（変わったときだけ）。
@@ -861,7 +964,14 @@ actor CloudSync: CKSyncEngineDelegate {
             me: me,
             zones: groups.values
                 .filter(\.isPaired)
-                .map { CloudContext.Zone(groupID: $0.id, zoneName: $0.zoneName, ownerName: $0.ownerName) }
+                .map { group in
+                    CloudContext.Zone(
+                        groupID: group.id,
+                        zoneName: group.zoneName,
+                        ownerName: group.ownerName,
+                        names: Dictionary(group.members.map { ($0.id, $0.name) }, uniquingKeysWith: { _, last in last })
+                    )
+                }
                 .sorted { $0.zoneName < $1.zoneName }
         )
         guard context != savedContext else { return }

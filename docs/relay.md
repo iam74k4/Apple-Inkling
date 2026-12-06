@@ -3,7 +3,7 @@
 2026-12-06 に作った。相手の投函・スタンプ・取り消し・解除を、数秒で知らせるための中継（要件 R-2〜R-5・T-7〜T-9・T-14〜T-17・T-24・T-31・T-38）。
 Cloudflare Workers と Durable Objects で動く。コードは `relay/`、テストは `relay/test/`。
 
-所有者にしかできないこと（Cloudflare のアカウント、`wrangler` のログインとデプロイ、APNs の鍵の登録、本番の App Attest の確認）は、下の「所有者に頼むこと」にまとめた。
+所有者にしかできないこと（Cloudflare のアカウント、`wrangler` のログインとデプロイ、APNs の鍵の登録、通知サービス拡張の Bundle ID の登録、本番の App Attest の確認）は、下の「所有者に頼むこと」にまとめた。
 鍵（.p8）やトークンは、リポジトリに入れない。
 
 ## 仕組み
@@ -53,6 +53,27 @@ Cloudflare Workers と Durable Objects で動く。コードは `relay/`、テ�
 - アサーションは、見出しの `x-inkling-key`（鍵の ID）と `x-inkling-assertion`（base64）で渡す。clientData は「メソッド パス\n本文」。窓口や本文を差し替えた頼みは通らない。カウンタが進んでいない頼み（使い回し）も通らない
 - 回数の上限は鍵ごとに、続けて 30 回まで、そのあとは 20 秒に1回ずつ戻る（1時間に 180 回ほど）
 - 運営が端末を止める道具（T-32）は、まだ無い。別の PR で作る
+
+## アプリ側（T-3・T-9・T-29・T-31・F-4）
+
+| どこ | すること |
+|---|---|
+| `Inkling/Relay/RelayClient.swift` | 鍵を用意して中継に登録する（`prepare`）。受け取る側の登録（`PUT/DELETE /inbox`）。知らせ・予約を頼む。頼みは1つずつ順に送る（カウンタが送った順に届くように） |
+| `Inkling/Sync/CloudSync.swift` | 鍵の ID と環境を Device の記録に載せる（T-3）。投函・スタンプ・取り消し・解除のとき、iCloud への保存と同時に中継を呼ぶ（R-5）。つながっている相手の鍵の ID を、受け取ってよい相手として渡す（T-31） |
+| `Inkling/App/AppDelegate.swift` | トークンを受け取って登録する。アプリを開いている間は通知を出さずに取りに行く（T-29）。通知を押したら、その一枚を描いた順に見せる（F-20）。中継がアプリを起こしたら、iCloud から取り直す |
+| `InklingNotifications/` | 通知サービス拡張（T-9）。iCloud から一枚を取り、App Group に置き、名前と小さな絵を付け、ウィジェットを描き直させる。まだ見えなければ約6秒の間、取り直す（R-5） |
+| `Inkling/Settings/SettingsScreen.swift` | 「通知」の切り替え（F-4）。中継の場所が書いてあるビルドで、ふたりのときだけ出る |
+
+- 通知の許可は、相手とつながったときに一度だけ聞く。中継に渡す「通知を出すか」は、iOS の許可と設定の切り替えの両方がオンのとき
+- 中継の場所は `Config/Base.xcconfig` の `RELAY_HOST_Debug`（開発用の中継）と `RELAY_HOST_Release`（本番の中継）。空のあいだは中継を使わず、いままでどおり iCloud の知らせだけで動く
+  - `https://` を付けないホスト名だけを書く（xcconfig では `//` から後ろがコメントになるため）
+  - 手元の `wrangler dev` で試すときは、`Config/Secrets.xcconfig`（.gitignore 済み）に `RELAY_HOST_Debug = localhost:8787` と書く。シミュレータから Mac の localhost に届く
+
+### 最初の版でできないこと
+
+- ウィジェットの ♡ ボタンは、中継を呼ばない。ウィジェットは App Attest の鍵を持てない（鍵はアプリのもの）ので、♡ は iCloud に書くだけにして、次にアプリが動いたときにアプリが知らせる（相手に届くのが遅れることがある）
+- 宛先は人ごとに1つ（その人がいちばん新しく Device の記録を書いた端末の鍵）。最初の版は iPhone だけなので、ひとりで2台の iPhone を使うと、片方にしか知らせが届かない（もう片方は iCloud の知らせで追いつく）
+- 送り手を止める道具（T-32）・描いています（T-36）・ライブアクティビティ（T-37）は、まだ無い
 
 ## 開発用と本番用（T-24・T-15）
 
@@ -124,7 +145,8 @@ npm run deploy:production
 ```
 
 - 出てきた URL（`https://inkling-relay-dev.<アカウント>.workers.dev` と `https://inkling-relay.<アカウント>.workers.dev`）を控える
-- URL は秘密ではない。アプリが読む先として `Config/Base.xcconfig` の `RELAY_HOST_DEBUG`・`RELAY_HOST_RELEASE` に書いてコミットする（アプリ側の PR で足す）
+- URL は秘密ではない。アプリが読む先として、`Config/Base.xcconfig` の `RELAY_HOST_Debug` に開発用の、`RELAY_HOST_Release` に本番のホスト名（`https://` を付けない）を書き、作業ブランチから develop への PR でコミットする
+  - 書くまでは、アプリは中継を使わない（設定の「通知」も出ない）
 
 ### 5. デプロイを確かめる
 
@@ -137,7 +159,18 @@ curl -i https://inkling-relay.<アカウント>.workers.dev/live                
 - 開発用の確かめは偽のトークンで送るので、通知は届かない。Cloudflare のダッシュボードの Workers のログに `apns.sent type=alert status=400 reason=BadDeviceToken` が出ていれば、Workers から APNs に届いている（APNs は HTTP/2 だけを受け付ける。Workers の fetch で届くかは、ここで初めて分かる）
 - ログにトークンや鍵の ID が出ていないことも見る（T-17。長い並びは `[伏せ字]` になる）
 
-### 6. 本番の App Attest を確かめる（TestFlight のビルドで）
+### 6. 通知サービス拡張の Bundle ID を登録する（アプリ側の PR を develop に入れる前に）
+
+アプリ側の PR で、通知サービス拡張（`com.iam74k4.Inkling.Notifications`）が増えた。CI の書き出しは自動署名でも Bundle ID の登録や
+Capability の変更をしないので、登録しないまま develop に入れると、release.yml が TestFlight へ送る段階でプロファイルを作れずに止まる。
+
+1. Certificates, Identifiers & Profiles →「Identifiers」→「+」→「App IDs」→「App」
+2. Bundle ID は Explicit で `com.iam74k4.Inkling.Notifications`
+3. Capability は **iCloud**（CloudKit。コンテナ `iCloud.com.iam74k4.Inkling` を選ぶ）と **App Groups**（`group.com.iam74k4.Inkling` を選ぶ）。Push Notifications は要らない
+   - 手元の Xcode で一度実機に入れれば、自動で登録される。そのときも、Identifiers で iCloud のコンテナと App Groups が付いているかを確かめる
+4. `docs/release-flow.md` の「一度だけの準備」の表にも足してある
+
+### 7. 本番の App Attest を確かめる（TestFlight のビルドで）
 
 本番の App Attest は、TestFlight か App Store のアプリでしか試せない（Xcode から入れたアプリは開発環境）。
 
@@ -148,5 +181,8 @@ curl -i https://inkling-relay.<アカウント>.workers.dev/live                
 ## まだ確かめていないこと
 
 - Workers の fetch から APNs（HTTP/2）に届くか。上の 5 で確かめる
-- 本番の App Attest の証明が通るか。上の 6 で確かめる（テストでは、テストの中で作った CA で、同じ形を確かめただけ）
+- 本番の App Attest の証明が通るか。上の 7 で確かめる（テストでは、テストの中で作った CA で、同じ形を確かめただけ）
 - 実機どうしで、送ってから通知・画面・ウィジェットが変わるまでの秒数（R-6）
+- アプリ側は、シミュレータでビルドとテスト（`make ci`）が通るところまで。中継につないで、通知が届き、通知サービス拡張が文と絵を書き直すところは、
+  中継のデプロイ（上の 4）のあとで `docs/device-test.md` の「中継ができてから」に沿って確かめる
+- 通知サービス拡張が使えるメモリ（約 24 MB）に、大きな紙の絵が収まるか。長い辺を 600 ピクセルほどに縮めて描いているが、実機では測っていない

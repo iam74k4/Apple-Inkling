@@ -10,6 +10,18 @@ APP_GROUP_ID = group.$(APP_BUNDLE_ID)
 // コンテナの ID は一度作ると消せないので、アプリの名前が変わっても、この ID は変えない（要件 S-1）。
 CLOUDKIT_CONTAINER_ID = iCloud.$(APP_BUNDLE_ID)
 
+// 知らせの中継（relay/。要件 T-14・T-24。docs/relay.md）の場所。https:// を付けないホスト名だけを書く（xcconfig では // から後ろがコメントになるため）。
+// 開発用のビルド（Debug）は開発用の中継、提出用（Release）は本番の中継に向ける。空なら中継を使わず、いままでどおり iCloud の知らせだけで動く。
+// 所有者がデプロイしたら、ここに workers.dev のホスト名を書く（docs/relay.md の「所有者に頼むこと」）。
+// 手元の wrangler dev で試すときは、Secrets.xcconfig に RELAY_HOST_Debug = localhost:8787 と書く（シミュレータから Mac の localhost に届く）。
+RELAY_HOST_Debug =
+RELAY_HOST_Release =
+RELAY_HOST = $(RELAY_HOST_$(CONFIGURATION))
+
+// App Attest の rpId（チーム ID とバンドル ID。要件 T-15）。開発用のソフトの鍵が、本物と同じ形のアサーションを作るのに使う。
+// シミュレータ向けのビルドは DEVELOPMENT_TEAM を空にする（Makefile の SIM_SIGNING）ので、チーム ID はここに直に書く。
+APP_ATTEST_APP_ID = NL9ZXK2SGR.$(APP_BUNDLE_ID)
+
 MARKETING_VERSION = 0.1.0
 CURRENT_PROJECT_VERSION = 1
 
