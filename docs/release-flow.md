@@ -155,8 +155,9 @@ App Store Connect → **ユーザとアクセス** → **統合** → **App Stor
 ### 4. 振る舞いを変えたいとき（Variables、任意）
 
 秘密ではないので、**リポジトリの** Variables に置く（Settings → Secrets and variables → Actions → Variables）。
-`ASC_AUTO_SUBMIT` は submit ジョブの、`TESTFLIGHT_EXTERNAL_GROUP` は beta-distribute ジョブの job-level `if` で読んでいて、
-そこは Environment が解決される前に評価されるため、Environment 側に置くと効かない。
+`ASC_AUTO_SUBMIT` は submit ジョブの job-level `if` で読んでいて、そこは Environment が解決される前に評価されるため、
+Environment 側に置くと効かない。`TESTFLIGHT_EXTERNAL_GROUP` は upload ジョブの中で読み、beta-distribute ジョブはその値を
+受け取って動くので、どちらに置いても効く（ほかと揃えて、リポジトリの Variables に置く）。
 
 | 変数名 | 既定 | 効果 |
 |---|---|---|
@@ -270,6 +271,11 @@ Inkling はリポジトリの Variable `TESTFLIGHT_EXTERNAL` を `true` にし�
    - ビルドをグループに足し、**ベータ版 App Review に出す**。同じ版の 2 つめ以降のビルドは、多くの場合すぐ通る
    - 足し済み・出し済み・承認済みなら、その段は何もしない。落ちたら、run の **Re-run failed jobs** でこのジョブだけをやり直せる
      （アーカイブとアップロードはやり直さない）
+   - 同じ版の前のビルドが、まだベータ版 App Review を待っているときは、グループに足すだけにして、審査には出さずに
+     **緑で終える**（run の Annotations に notice が出る）。前の審査を待っているあいだに出すと、Apple が断るかもしれない
+     （断るかは確かめていない）ため。前の審査が通れば、次の develop へのマージのビルドは自動で出て、多くの場合すぐ通る。
+     出さずに終えたビルドを出したいときは、その run の **beta-distribute** ジョブを Re-run するか、App Store Connect の
+     TestFlight でそのビルドを開いて審査に出す
    - 出せなかったときは、Apple の返した理由をログに出して赤く止まる。よくあるのは、2・3 の **テスト情報**・
      **ベータ版 App Review 情報** が空のとき。直してから再実行するか、グループの **ビルド** の画面から手で審査に出す
    - Variable が空なら、このジョブは走らない。これまでどおり、グループの **ビルド** で手で足す（4 と同じく審査に出る）
@@ -322,6 +328,7 @@ Actions → release → Run workflow（main・`mode=submit`）で審査に出し
 | beta-distribute が「外部テストのグループ … が見つかりません」 | Variable `TESTFLIGHT_EXTERNAL_GROUP` の名前（上の 4）。内部テストのグループの名前を入れても止まる |
 | beta-distribute が「ベータ版 App Review に出せませんでした」 | TestFlight の **テスト情報** と **ベータ版 App Review 情報**（上の「[外部テストで配る](#外部テストで配るふたりで試す)」の 2・3）。ログのいちばん下に Apple の返した理由が出る |
 | beta-distribute が「リジェクトされました」 | App Store Connect の TestFlight で理由を見て、直したビルドを develop へ入れる |
+| beta-distribute が緑なのに、外部テスターに届かない | run の notice に「前のビルドがまだ審査を待っている」と出ていれば、審査に出していない（上の「外部テストで配る」の 6） |
 
 ---
 

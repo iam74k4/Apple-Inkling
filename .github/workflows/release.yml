@@ -89,8 +89,10 @@ jobs:
       version: ${{ steps.plan.outputs.version }}
       build: ${{ steps.archive.outputs.build }}
       uploaded: ${{ steps.upload.outputs.uploaded }}
-      # testflight で、外部テストにも回せる形（社内テスト専用の印なし）で送るとき true。beta-distribute ジョブが見る。
-      external: ${{ steps.plan.outputs.external }}
+      # beta-distribute ジョブが足す外部テストのグループの名前。testflight で外部テストにも回せる形（社内テスト専用の
+      # 印なし）で送り、Variable TESTFLIGHT_EXTERNAL_GROUP が入っているときだけ値がある。beta-distribute ジョブの if と
+      # このジョブの Summary は、どちらもこの値で決める（下の「出す版かどうかを判定」）。
+      external_group: ${{ steps.plan.outputs.external_group }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -129,9 +131,19 @@ jobs:
           fi
           # 外部テストのグループに足してベータ版 App Review に出す（beta-distribute ジョブ）のは、testflight で外部テストにも
           # 回せる形で送るときだけ。main のビルド（submit / upload）は App Store の審査の側で扱うので、ここでは配らない。
+          # グループの名前は、ここ（Environment を解決したあと）で読んだ値を出力にし、beta-distribute ジョブの if と
+          # アップロードの Summary の両方がそれを見る。job の if で vars を直に読むと、リポジトリの Variables しか見えず、
+          # Environment「release」の側に置いた値では、Summary は「足します」と言うのにジョブは黙って飛ばされる。
           if [ "$MODE" = testflight ] && [ "$TESTFLIGHT_EXTERNAL" = true ]; then
-            echo "external=true" >> "$GITHUB_OUTPUT"
-            if [ -z "$TESTFLIGHT_EXTERNAL_GROUP" ]; then
+            case "$TESTFLIGHT_EXTERNAL_GROUP" in
+              *$'\n'* | *$'\r'*)
+                # GITHUB_OUTPUT は 1 行 1 つなので、改行の入った値はほかの出力を書き換えうる。
+                echo "::error::Variable TESTFLIGHT_EXTERNAL_GROUP に改行が入っています。グループの名前だけにしてください。"
+                exit 1 ;;
+            esac
+            if [ -n "$TESTFLIGHT_EXTERNAL_GROUP" ]; then
+              echo "external_group=$TESTFLIGHT_EXTERNAL_GROUP" >> "$GITHUB_OUTPUT"
+            else
               echo "::notice::Variable TESTFLIGHT_EXTERNAL_GROUP が空なので、外部テストのグループには足しません。App Store Connect の TestFlight で手で足してください。"
             fi
           elif [ "$MODE" = testflight ] && [ -n "$TESTFLIGHT_EXTERNAL_GROUP" ]; then
@@ -468,7 +480,8 @@ jobs:
           ASC_API_ISSUER_ID: ${{ secrets.ASC_API_ISSUER_ID }}
           BUILD: ${{ steps.archive.outputs.build }}
           VERSION: ${{ steps.plan.outputs.version }}
-          TESTFLIGHT_EXTERNAL_GROUP: ${{ vars.TESTFLIGHT_EXTERNAL_GROUP }}
+          # beta-distribute ジョブの if と同じ値（上の「出す版かどうかを判定」の出力）を見る。
+          EXTERNAL_GROUP: ${{ steps.plan.outputs.external_group }}
         run: |
           make upload INTERNAL_BUILD="$INTERNAL_BUILD"
           echo "uploaded=true" >> "$GITHUB_OUTPUT"
@@ -477,9 +490,9 @@ jobs:
             if [ "$INTERNAL_BUILD" = YES ]; then
               KIND="社内テスト専用"
               NOTE="審査には出していません（社内テスト専用のビルドは審査にも外部テストにも出せません）"
-            elif [ -n "$TESTFLIGHT_EXTERNAL_GROUP" ]; then
+            elif [ -n "$EXTERNAL_GROUP" ]; then
               KIND="外部テストにも回せる形"
-              NOTE="App Store の審査には出していません。続く beta-distribute ジョブが、処理を待って外部テストのグループ「${TESTFLIGHT_EXTERNAL_GROUP}」に足し、ベータ版 App Review に出します。App Store の版には手で紐づけないでください"
+              NOTE="App Store の審査には出していません。続く beta-distribute ジョブが、処理を待って外部テストのグループ「${EXTERNAL_GROUP}」に足し、ベータ版 App Review に出します。App Store の版には手で紐づけないでください"
             else
               KIND="外部テストにも回せる形"
               NOTE="App Store の審査には出していません。外部テストのグループに手で足すと、テスターに届きます（ベータ版 App Review を通ってから）。App Store の版には手で紐づけないでください"
@@ -615,13 +628,13 @@ jobs:
   # このジョブが処理を待つあいだも実行は終わっていないので、次の release.yml の実行は待たされる（上の concurrency）。
   beta-distribute:
     needs: upload
-    # 走るのは、testflight で外部テストにも回せる形で送り（upload の external。TESTFLIGHT_EXTERNAL=true）、
-    # 送るグループの名前（Variable TESTFLIGHT_EXTERNAL_GROUP）が入っているときだけ。
-    # ここ（job の if）は Environment を解決する前に評価されるので、vars はリポジトリの Variables しか読めない。
+    # 走るのは、testflight で外部テストにも回せる形で送り（TESTFLIGHT_EXTERNAL=true）、送るグループの名前
+    # （Variable TESTFLIGHT_EXTERNAL_GROUP）が入っているときだけ。どちらも upload の external_group にまとめてある。
+    # ここ（job の if）は Environment を解決する前に評価され、vars はリポジトリの Variables しか読めないので、
+    # vars を直に見ずに upload の出力を見る（Environment 側に置いた値でも、Summary とこのジョブが食い違わない）。
     if: >-
       needs.upload.outputs.uploaded == 'true' &&
-      needs.upload.outputs.external == 'true' &&
-      vars.TESTFLIGHT_EXTERNAL_GROUP != ''
+      needs.upload.outputs.external_group != ''
     runs-on: ubuntu-24.04
     # upload と同じ API キーを使う。
     environment: release
@@ -664,6 +677,8 @@ jobs:
           cat "$RUNNER_TEMP/what-to-test.txt"
 
       # 足し済み・出し済み・承認済みなら、その段は何もしない（再実行してよい）。
+      # 同じ版の前のビルドがまだベータ版 App Review を待っているときは、グループに足すだけにして、緑で終える
+      # （result=deferred）。そのあいだに出すと Apple が断るかもしれず、断られると赤く止まって手でやり直すことになるため。
       - name: 外部テストのグループに足して、ベータ版 App Review に出す
         env:
           ASC_API_KEY_ID: ${{ secrets.ASC_API_KEY_ID }}
@@ -671,16 +686,31 @@ jobs:
           ASC_API_KEY_P8: ${{ secrets.ASC_API_KEY_P8 }}
           VERSION: ${{ needs.upload.outputs.version }}
           BUILD: ${{ needs.upload.outputs.build }}
-          GROUP: ${{ vars.TESTFLIGHT_EXTERNAL_GROUP }}
+          GROUP: ${{ needs.upload.outputs.external_group }}
         run: |
-          python3 scripts/asc.py beta-distribute \
+          # asc.py は結果を key=value の行で stdout に出す（進み具合は stderr）。
+          OUT=$(python3 scripts/asc.py beta-distribute \
             --version "$VERSION" \
             --build "$BUILD" \
             --group "$GROUP" \
-            --notes-file "$RUNNER_TEMP/what-to-test.txt"
+            --notes-file "$RUNNER_TEMP/what-to-test.txt")
+          RESULT=$(printf '%s\n' "$OUT" | sed -n 's/^result=//p')
+          WAITING=$(printf '%s\n' "$OUT" | sed -n 's/^waiting=//p')
+          case "$RESULT" in
+            submitted)
+              STATUS="ベータ版 App Review に出しました。通ると、グループのテスターの TestFlight アプリに届きます（同じ版の 2 つめ以降のビルドは、多くの場合すぐ通ります）" ;;
+            already)
+              STATUS="もうベータ版 App Review に出し済みか、通っています（出し直していません）" ;;
+            deferred)
+              STATUS="同じ版のビルド ${WAITING} がまだベータ版 App Review を待っているので、このビルドはグループに足すだけにしました（審査には出していません）。前の審査が通ったあと、次の develop へのマージのビルドは自動で出ます。このビルドを出すなら、この run の beta-distribute ジョブを Re-run するか、App Store Connect の TestFlight でこのビルドを審査に出してください"
+              echo "::notice::${STATUS}" ;;
+            *)
+              echo "::error::asc.py beta-distribute の結果を読めません（${RESULT:-空}）。"
+              exit 1 ;;
+          esac
           {
             echo "### TestFlight の外部テスト"
             echo ""
             echo "- 版 ${VERSION}、ビルド ${BUILD} を、外部テストのグループ「${GROUP}」に足しました"
-            echo "- ベータ版 App Review を通ると、グループのテスターの TestFlight アプリに届きます（同じ版の 2 つめ以降のビルドは、多くの場合すぐ通ります）"
+            echo "- ${STATUS}"
           } >> "$GITHUB_STEP_SUMMARY"

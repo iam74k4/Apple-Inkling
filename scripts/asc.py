@@ -779,13 +779,30 @@ def add_build_to_group(build_id, group):
             body={"data": [{"type": "builds", "id": build_id}]},
         )
     except ApiError as error:
+        hint = access_hint(error)
+        if not hint and error.status in (409, 422):
+            # release.yml はこのジョブを TESTFLIGHT_EXTERNAL=true の実行でしか走らせないので、社内テスト専用の
+            # ビルドがここへ来るのは、手で流したときか、その値の前に送ったビルドを渡したときくらい。
+            hint = (
+                "考えられるのは、このビルドが社内テスト専用（testFlightInternalTestingOnly）で送られていること"
+                "（Variable TESTFLIGHT_EXTERNAL を true にする前に送ったビルドを、手で渡したときなど。"
+                "release.yml は TESTFLIGHT_EXTERNAL=true の実行でしかこのジョブを走らせない）。"
+            )
         die(
-            f"ビルドを外部テストのグループ「{name}」に足せませんでした。社内テスト専用"
-            "（testFlightInternalTestingOnly）で送ったビルドは、外部テストのグループに足せません"
-            "（リポジトリの Variable TESTFLIGHT_EXTERNAL が true か、確かめてください）。"
-            f"\n{error}"
+            f"ビルドを外部テストのグループ「{name}」に足せませんでした（HTTP {error.status}）。{hint}\n"
+            f"Apple の返した理由:\n{describe_errors(error.detail)}"
         )
     log(f"ビルドを外部テストのグループ「{name}」に足しました。")
+
+
+def access_hint(error):
+    """鍵の設定や権限が原因と分かるエラーなら、直し方の一文を返す。それ以外は空文字。"""
+    if error.status in (401, 403):
+        return (
+            "API キーの設定か権限が足りません。Environment「release」の Secrets と、キーのロールが Admin かを"
+            "確かめてください（docs/release-flow.md の「一度だけの準備」の 2・3）。"
+        )
+    return ""
 
 
 def beta_review_state(build_id):
@@ -861,7 +878,12 @@ def submit_for_beta_review(build_id):
         )
     except ApiError as error:
         if error.status not in (409, 422):
-            raise
+            die(
+                f"ベータ版 App Review に出せませんでした（HTTP {error.status}）。{access_hint(error)}"
+                "ビルドはもうグループに入っているので、失敗したジョブを再実行するか、App Store Connect の "
+                "TestFlight でこのビルドを手で審査に出してください。\n"
+                f"Apple の返した理由:\n{describe_errors(error.detail)}"
+            )
         # 前の実行や画面の操作と重なって、出し済みになっていることがある。
         if beta_review_state(build_id) in BETA_REVIEW_PENDING_STATES | {"APPROVED"}:
             log("このビルドは、もうベータ版 App Review に出ていました。")
@@ -873,13 +895,54 @@ def submit_for_beta_review(build_id):
             "「ベータ版 App Review 情報」（連絡先の名前・電話番号・メール）が空"
             "（docs/release-flow.md の「外部テストで配る」の 2・3）\n"
             "  - テスト内容が空（CHANGELOG.md に版の節が無い）\n"
-            "  - 前のビルドが、まだベータ版 App Review を待っている"
-            "（その審査が終わってから、失敗したジョブを再実行する）\n"
-            "ビルドはもうグループに入っているので、App Store Connect の TestFlight のグループの画面から"
-            "手で審査に出してもかまいません。\n"
+            "  - ほかの版のビルドが、まだベータ版 App Review を待っている（同じ版のビルドが待っているときは、"
+            "出す前に気づいて出さずに終える。ほかの版のときに Apple が断るかは確かめていない）\n"
+            "ビルドはもうグループに入っているので、前の審査が終わってから失敗したジョブを再実行するか、"
+            "App Store Connect の TestFlight でこのビルドを手で審査に出してください。\n"
             f"Apple の返した理由:\n{describe_errors(error.detail)}"
         )
     log("ベータ版 App Review に出しました。通ると、外部テストのテスターに届きます。")
+
+
+def build_waiting_for_beta_review(app, version, build_id):
+    """同じ版のほかのビルドで、ベータ版 App Review を待っているもののビルド番号。無ければ None。
+
+    前のビルドの審査を待っているあいだに次のビルドを出すと、Apple が 409 で断るかもしれない
+    （断るかどうかは確かめていない）。断られると run が赤く止まり、審査が済んでから手でやり直す
+    ことになるので、出す前に気づいて、出さずに終える。前の審査が通れば、同じ版の次のビルドは
+    多くの場合すぐ通るので、次の develop へのマージか、このジョブの再実行で出せばよい。
+
+    確かめの問い合わせ自体が失敗したときは、止めずに出しにいく（出したときの失敗は、
+    submit_for_beta_review が理由と次の手を出す）。
+    """
+    try:
+        found = api(
+            "GET",
+            "/v1/builds",
+            params={
+                "filter[app]": app,
+                "filter[preReleaseVersion.version]": version,
+                "filter[preReleaseVersion.platform]": PLATFORM,
+                "filter[betaAppReviewSubmission.betaReviewState]": ",".join(
+                    sorted(BETA_REVIEW_PENDING_STATES)
+                ),
+                "sort": "-uploadedDate",
+                "limit": 10,
+            },
+        )["data"]
+    except ApiError as error:
+        log(
+            "warning: 同じ版のほかのビルドが審査を待っているかを確かめられませんでした。"
+            f"そのまま出しにいきます。\n{error}"
+        )
+        return None
+    for other in found:
+        if other["id"] == build_id:
+            continue
+        number = (other.get("attributes") or {}).get("version") or ""
+        # stdout に出して release.yml が読むので、形を確かめておく。
+        return number if NUMBER_PATTERN.fullmatch(number) else "?"
+    return None
 
 
 def cmd_beta_distribute(args):
@@ -888,6 +951,12 @@ def cmd_beta_distribute(args):
     外部テストのグループには自動配信が無い（内部テストのグループだけにある）ので、
     新しいビルドは毎回グループに足して審査に出す必要がある。それを release.yml から行う。
     どの段も、済んでいれば何もしないので、失敗したジョブを再実行してもよい。
+
+    結果は stdout に key=value の行で出す（release.yml が notice と Summary に使う）。
+        result=submitted   審査に出した
+        result=already     もう出し済み・承認済み（出し直していない）
+        result=deferred    同じ版のほかのビルドが審査を待っているので、グループに足すだけにした
+        waiting=<番号>     deferred のとき、審査を待っているビルドの番号
     """
     app = app_id()
     build = find_build(app, args.build, args.version)
@@ -922,8 +991,19 @@ def cmd_beta_distribute(args):
     add_build_to_group(build_id, group)
     if done:
         log(f"{done}。審査には出し直しません。")
+        print("result=already")
+        return
+    waiting = build_waiting_for_beta_review(app, args.version, build_id)
+    if waiting:
+        log(
+            f"同じ版のビルド {waiting} が、まだベータ版 App Review を待っています。このビルドは"
+            "グループに足すだけにして、審査には出しません。"
+        )
+        print("result=deferred")
+        print(f"waiting={waiting}")
         return
     submit_for_beta_review(build_id)
+    print("result=submitted")
 
 
 # --- state ----------------------------------------------------------------
