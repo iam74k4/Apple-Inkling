@@ -5,10 +5,12 @@ main へマージしたあとの「アップロード → 処理待ち → 審�
 人手を挟まずに進めるために使う。fastlane を丸ごと持ち込むほどの量ではないので、
 必要な操作だけを置く。
 
-    wait-build     アップロードしたビルドの処理が終わるのを待つ
-    submit         バージョンにビルドを紐づけ、リリースノートを入れて審査に出す
-    state          いま App Store 側がそのバージョンをどう扱っているかを表示する
-    version-info   配信中（または指定した）版の版番号・状態・紐づいたビルド番号を表示する
+    wait-build        アップロードしたビルドの処理が終わるのを待つ
+    submit            バージョンにビルドを紐づけ、リリースノートを入れて審査に出す
+    beta-distribute   ビルドを TestFlight の外部テストのグループに足し、テスト内容を入れて
+                      ベータ版 App Review に出す（develop のビルドをふたりで試すため）
+    state             いま App Store 側がそのバージョンをどう扱っているかを表示する
+    version-info      配信中（または指定した）版の版番号・状態・紐づいたビルド番号を表示する
 
 認証は App Store Connect API キー（.p8）。次の環境変数を読む。
 
@@ -312,7 +314,8 @@ def cmd_wait_build(args):
                         "このビルドは輸出コンプライアンス（暗号の使用）が未回答です。"
                         "アプリの Info.plist に ITSAppUsesNonExemptEncryption = NO を入れる"
                         "（project.yml で設定する）か、App Store Connect の TestFlight で"
-                        "このビルドに回答してから、失敗した submit ジョブを再実行してください。"
+                        "このビルドに回答してから、失敗したジョブ（submit か beta-distribute）を"
+                        "再実行してください。"
                     )
                 print(build["id"])
                 return
@@ -325,7 +328,7 @@ def cmd_wait_build(args):
             die(
                 f"{args.timeout} 秒待ちましたが処理が終わりませんでした。"
                 "アップロード自体は終わっているので、App Store Connect で"
-                "処理の終了を確認してから、失敗した submit ジョブだけを"
+                "処理の終了を確認してから、失敗したジョブ（submit か beta-distribute）だけを"
                 "再実行してください（Re-run failed jobs）。"
             )
         time.sleep(args.interval)
@@ -645,6 +648,284 @@ def cmd_submit(args):
     submit_for_review(app, version_id)
 
 
+# --- beta-distribute ------------------------------------------------------
+
+# ベータ版 App Review（betaAppReviewSubmissions の betaReviewState）で、出し済みの状態。
+BETA_REVIEW_PENDING_STATES = {"WAITING_FOR_REVIEW", "IN_REVIEW"}
+# ビルドの外部テストの状態（buildBetaDetail の externalBuildState）で、もう外部テスターに届く状態。
+# 同じ版の 2 つめ以降のビルドは、審査を待たずにここへ来ることがある。
+BETA_TESTABLE_STATES = {"BETA_APPROVED", "READY_FOR_BETA_TESTING", "IN_BETA_TESTING"}
+# 同じく、出し済みで審査を待っている状態。
+BETA_IN_REVIEW_STATES = {"WAITING_FOR_BETA_REVIEW", "IN_BETA_REVIEW"}
+
+
+def find_external_group(app, name):
+    """名前が一致する外部テストのグループを探す。
+
+    filter[name] の一致のしかた（完全一致か部分一致か）に頼らないよう、名前はここでも比べる。
+    内部テストのグループの名前を渡したときは、外部テストのグループと取り違えたまま
+    進まないように止める（内部のグループには自動配信があり、ここで足す必要が無い）。
+    """
+    found = [
+        group
+        for group in api(
+            "GET",
+            "/v1/betaGroups",
+            params={"filter[app]": app, "filter[name]": name, "limit": 200},
+        )["data"]
+        if group["attributes"].get("name") == name
+    ]
+    external = [g for g in found if not g["attributes"].get("isInternalGroup")]
+    if len(external) == 1:
+        return external[0]
+    if len(external) > 1:
+        die(f"外部テストのグループ「{name}」が {len(external)} つあります。名前を分けてください。")
+    if found:
+        die(
+            f"グループ「{name}」は内部テストのグループです。内部のグループには App Store Connect の"
+            "自動配信で届くので、ここでは外部テストのグループの名前を渡してください"
+            "（リポジトリの Variable TESTFLIGHT_EXTERNAL_GROUP）。"
+        )
+    others = api(
+        "GET", "/v1/betaGroups", params={"filter[app]": app, "limit": 200}
+    )["data"]
+    names = [
+        g["attributes"].get("name")
+        for g in others
+        if not g["attributes"].get("isInternalGroup")
+    ]
+    listed = "、".join(f"「{n}」" for n in names) if names else "（ありません）"
+    die(
+        f"外部テストのグループ「{name}」が見つかりません。いまある外部テストのグループ: {listed}。"
+        "App Store Connect の TestFlight でグループを作るか、リポジトリの Variable "
+        "TESTFLIGHT_EXTERNAL_GROUP を直してください（docs/release-flow.md の「外部テストで配る」）。"
+    )
+
+
+def set_what_to_test(build_id, notes, locale, required):
+    """「テスト内容」（betaBuildLocalizations の whatsNew）を入れる。
+
+    外部テストのビルドは、この欄が空だとベータ版 App Review に出せない。ロケールの入れ物が
+    まだ無ければ作り、あれば書き換える。中身が同じなら触らない（再実行で余計な PATCH をしない）。
+
+    required が偽（もう審査に出し済み・承認済み）のときは、書き換えに失敗しても警告にとどめる。
+    テスターに届くかどうかは、もう決まっているため。
+    """
+    localizations = api("GET", f"/v1/builds/{build_id}/betaBuildLocalizations")["data"]
+    current = next(
+        (item for item in localizations if item["attributes"].get("locale") == locale),
+        None,
+    )
+    try:
+        if current is None:
+            api(
+                "POST",
+                "/v1/betaBuildLocalizations",
+                body={
+                    "data": {
+                        "type": "betaBuildLocalizations",
+                        "attributes": {"locale": locale, "whatsNew": notes},
+                        "relationships": {
+                            "build": {"data": {"type": "builds", "id": build_id}}
+                        },
+                    }
+                },
+            )
+        elif (current["attributes"].get("whatsNew") or "").strip() == notes:
+            log(f"テスト内容（{locale}）は、もう同じ中身が入っています。")
+            return
+        else:
+            api(
+                "PATCH",
+                f"/v1/betaBuildLocalizations/{current['id']}",
+                body={
+                    "data": {
+                        "type": "betaBuildLocalizations",
+                        "id": current["id"],
+                        "attributes": {"whatsNew": notes},
+                    }
+                },
+            )
+    except ApiError as error:
+        if not required:
+            log(f"warning: テスト内容（{locale}）を入れられませんでした: {error}")
+            return
+        die(
+            f"テスト内容（{locale}）を入れられませんでした。テスト内容が空のままだと、"
+            f"ベータ版 App Review に出せません。\n{error}"
+        )
+    log(f"テスト内容を入れました（{locale}）。")
+
+
+def build_in_group(build_id, group_id):
+    """そのビルドが、もうグループに入っているか。"""
+    found = api(
+        "GET",
+        "/v1/builds",
+        params={"filter[id]": build_id, "filter[betaGroups]": group_id, "limit": 1},
+    )["data"]
+    return bool(found)
+
+
+def add_build_to_group(build_id, group):
+    name = group["attributes"].get("name")
+    if build_in_group(build_id, group["id"]):
+        log(f"ビルドは、もう外部テストのグループ「{name}」に入っています。")
+        return
+    try:
+        api(
+            "POST",
+            f"/v1/betaGroups/{group['id']}/relationships/builds",
+            body={"data": [{"type": "builds", "id": build_id}]},
+        )
+    except ApiError as error:
+        die(
+            f"ビルドを外部テストのグループ「{name}」に足せませんでした。社内テスト専用"
+            "（testFlightInternalTestingOnly）で送ったビルドは、外部テストのグループに足せません"
+            "（リポジトリの Variable TESTFLIGHT_EXTERNAL が true か、確かめてください）。"
+            f"\n{error}"
+        )
+    log(f"ビルドを外部テストのグループ「{name}」に足しました。")
+
+
+def beta_review_state(build_id):
+    """そのビルドのベータ版 App Review の状態。まだ出していなければ None。"""
+    found = api(
+        "GET",
+        "/v1/betaAppReviewSubmissions",
+        params={"filter[build]": build_id, "limit": 1},
+    )["data"]
+    return found[0]["attributes"].get("betaReviewState") if found else None
+
+
+def external_build_state(build_id):
+    """ビルドの外部テストの状態（READY_FOR_BETA_SUBMISSION・BETA_APPROVED など）。"""
+    detail = api("GET", f"/v1/builds/{build_id}/buildBetaDetail").get("data") or {}
+    return (detail.get("attributes") or {}).get("externalBuildState")
+
+
+def beta_review_done(build_id):
+    """もう審査に出し済みか、出さなくても外部テスターに届く状態か。
+
+    出し済み・承認済みのビルドをもう一度出すと、Apple は 409 を返すだけで理由が分かりにくい。
+    出さなくてよいときは、その状態を表す短い文を返す。出すべきときは None を返す。
+    リジェクトされていたら止める（同じビルドを出し直しても通らない）。
+    """
+    review = beta_review_state(build_id)
+    if review in BETA_REVIEW_PENDING_STATES:
+        return f"もうベータ版 App Review に出しています（{review}）"
+    if review == "APPROVED":
+        return "ベータ版 App Review を通っています（APPROVED）"
+    if review == "REJECTED":
+        die(
+            "このビルドはベータ版 App Review でリジェクトされました。App Store Connect の TestFlight で"
+            "理由を見て、直したビルドを develop へ入れてください（このビルドを出し直しても通りません）。"
+        )
+
+    external = external_build_state(build_id)
+    if external in BETA_TESTABLE_STATES:
+        return f"もう外部テスターに届く状態です（{external}）"
+    if external in BETA_IN_REVIEW_STATES:
+        return f"もうベータ版 App Review に出しています（{external}）"
+    if external == "BETA_REJECTED":
+        die(
+            "このビルドはベータ版 App Review でリジェクトされました（BETA_REJECTED）。"
+            "App Store Connect の TestFlight で理由を見て、直したビルドを develop へ入れてください。"
+        )
+    if external == "EXPIRED":
+        die("このビルドは期限切れ（EXPIRED）です。TestFlight のビルドは 90 日で切れます。")
+    if external == "MISSING_EXPORT_COMPLIANCE":
+        die(
+            "このビルドは輸出コンプライアンス（暗号の使用）が未回答です。"
+            "App Store Connect の TestFlight でこのビルドに回答してから、再実行してください。"
+        )
+    if external != "READY_FOR_BETA_SUBMISSION":
+        log(f"外部テストの状態は {external} です。そのまま審査に出してみます。")
+    return None
+
+
+def submit_for_beta_review(build_id):
+    """ベータ版 App Review に出す。出し済みかどうかは、呼ぶ側が beta_review_done で確かめておく。"""
+    try:
+        api(
+            "POST",
+            "/v1/betaAppReviewSubmissions",
+            body={
+                "data": {
+                    "type": "betaAppReviewSubmissions",
+                    "relationships": {
+                        "build": {"data": {"type": "builds", "id": build_id}}
+                    },
+                }
+            },
+        )
+    except ApiError as error:
+        if error.status not in (409, 422):
+            raise
+        # 前の実行や画面の操作と重なって、出し済みになっていることがある。
+        if beta_review_state(build_id) in BETA_REVIEW_PENDING_STATES | {"APPROVED"}:
+            log("このビルドは、もうベータ版 App Review に出ていました。")
+            return
+        die(
+            f"ベータ版 App Review に出せませんでした（HTTP {error.status}）。本当の理由は、いちばん下の"
+            "「Apple の返した理由」にあります。考えられるのは次のとおり。\n"
+            "  - App Store Connect の TestFlight の「テスト情報」（ベータ版の説明・フィードバックのメール）か、"
+            "「ベータ版 App Review 情報」（連絡先の名前・電話番号・メール）が空"
+            "（docs/release-flow.md の「外部テストで配る」の 2・3）\n"
+            "  - テスト内容が空（CHANGELOG.md に版の節が無い）\n"
+            "  - 前のビルドが、まだベータ版 App Review を待っている"
+            "（その審査が終わってから、失敗したジョブを再実行する）\n"
+            "ビルドはもうグループに入っているので、App Store Connect の TestFlight のグループの画面から"
+            "手で審査に出してもかまいません。\n"
+            f"Apple の返した理由:\n{describe_errors(error.detail)}"
+        )
+    log("ベータ版 App Review に出しました。通ると、外部テストのテスターに届きます。")
+
+
+def cmd_beta_distribute(args):
+    """develop のビルドを外部テストのグループに足し、ベータ版 App Review に出す（要件 S-7・T-22）。
+
+    外部テストのグループには自動配信が無い（内部テストのグループだけにある）ので、
+    新しいビルドは毎回グループに足して審査に出す必要がある。それを release.yml から行う。
+    どの段も、済んでいれば何もしないので、失敗したジョブを再実行してもよい。
+    """
+    app = app_id()
+    build = find_build(app, args.build, args.version)
+    if build is None:
+        die(
+            f"ビルド {args.version} ({args.build}) が App Store Connect にありません。"
+            "先に wait-build で処理が終わるのを待ってください。"
+        )
+    state = build["attributes"].get("processingState")
+    if state != "VALID":
+        die(
+            f"ビルド {args.version} ({args.build}) の処理がまだ終わっていません（{state}）。"
+            "先に wait-build で待ってください。"
+        )
+    build_id = build["id"]
+    group = find_external_group(app, args.group)
+    # リジェクト済みなら、グループに足したりテスト内容を書き換えたりする前に止める。
+    done = beta_review_done(build_id)
+
+    if args.notes_file:
+        with open(args.notes_file, encoding="utf-8") as handle:
+            notes = handle.read().strip()
+        if notes:
+            # 出し済み・承認済みなら、テスト内容の書き換えに失敗しても止めない。
+            set_what_to_test(build_id, notes, args.locale, required=done is None)
+        else:
+            log(
+                "warning: テスト内容が空でした（CHANGELOG.md に版の節が無い）。"
+                "空のままだと審査に出せません。"
+            )
+
+    add_build_to_group(build_id, group)
+    if done:
+        log(f"{done}。審査には出し直しません。")
+        return
+    submit_for_beta_review(build_id)
+
+
 # --- state ----------------------------------------------------------------
 
 
@@ -766,6 +1047,21 @@ def main():
         help="バージョンの用意までで止める（審査には出さない）",
     )
     submit.set_defaults(func=cmd_submit)
+
+    beta = sub.add_parser(
+        "beta-distribute",
+        help="ビルドを外部テストのグループに足し、ベータ版 App Review に出す",
+    )
+    beta.add_argument("--version", required=True, help="表示用バージョン（0.1.0 など）")
+    beta.add_argument("--build", required=True, help="ビルド番号（CFBundleVersion）")
+    beta.add_argument("--group", required=True, help="外部テストのグループの名前（ふたり など）")
+    beta.add_argument("--notes-file", help="テスト内容（What to Test）にする文のファイル")
+    beta.add_argument(
+        "--locale",
+        default="ja",
+        help="テスト内容を入れるロケール（既定: ja。アプリのプライマリ言語）",
+    )
+    beta.set_defaults(func=cmd_beta_distribute)
 
     state = sub.add_parser("state", help="バージョンの状態を表示する")
     state.add_argument("--version", required=True)

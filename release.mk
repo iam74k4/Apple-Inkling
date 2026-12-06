@@ -108,7 +108,9 @@ RELEASE_ENTITLEMENT_VALUES ?= \
 # YES を渡すのは release.yml の develop へのマージ（と mode=testflight）だけ。main へのマージや
 # mode=submit / upload / export は NO（既定）のままにする。develop のビルドが、取り違えて審査に出ないようにするため。
 # リポジトリの Variable TESTFLIGHT_EXTERNAL が true のときは、develop のビルドも NO で送る（TestFlight の外部テストに
-# 回すため。要件 S-7）。そのときも、自動で審査に出すのは main の実行が送ったビルドだけ。
+# 回すため。要件 S-7）。そのときも、自動で App Store の審査に出すのは main の実行が送ったビルドだけ。
+# 外部テストのグループ（Variable TESTFLIGHT_EXTERNAL_GROUP）に足してベータ版 App Review に出すのは、
+# release.yml の beta-distribute ジョブ（scripts/asc.py beta-distribute）。
 # Apple-SaifuLog では診断画面を入れるかも兼ねるが、Inkling には診断画面が無いので、送り方だけを決める。
 INTERNAL_BUILD ?= NO
 
@@ -356,7 +358,7 @@ export-ipa: release-auth
 
 # Config/ExportOptions.plist（destination=upload）で書き出し、そのまま App Store Connect へ送る。
 # 送った時点で戻る。App Store Connect 側の処理（10 分〜1 時間）は待たない
-# （CI では release.yml の submit ジョブが scripts/asc.py wait-build で待つ）。
+# （CI では release.yml の submit ジョブと beta-distribute ジョブが scripts/asc.py wait-build で待つ）。
 #
 # INTERNAL_BUILD=YES（develop へのマージ）は、testFlightInternalTestingOnly を true にした写しで送る。
 # develop のビルドが、審査や外部テストへ回らないようにするため（Apple が社内テスト専用のビルドを受け付けない）。
