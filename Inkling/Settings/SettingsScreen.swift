@@ -12,6 +12,7 @@ struct SettingsScreen: View {
     /// まとめて消している間。押せなくして、くるくるを出す。
     @State private var deleting = false
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         @Bindable var app = app
@@ -59,7 +60,8 @@ struct SettingsScreen: View {
                             }
                         }
                     }
-                    .task { notificationsAllowed = await NotificationPermission.isAllowed() }
+                    // iOS の設定で許可して戻ってきたら、読み直してボタンを消す。
+                    .task(id: scenePhase) { notificationsAllowed = await NotificationPermission.isAllowed() }
                 }
 
                 Section {

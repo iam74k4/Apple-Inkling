@@ -76,6 +76,12 @@ Cloudflare Workers と Durable Objects で動く。コードは `relay/`、テ�
 | `Inkling/Settings/SettingsScreen.swift` | 「通知」の切り替え（F-4）。中継の場所が書いてあるビルドで、ふたりのときだけ出る |
 
 - 通知の許可は、相手とつながったときに一度だけ聞く。中継に渡す「通知を出すか」は、iOS の許可と設定の切り替えの両方がオンのとき
+- 鍵の ID は、起動のときとアプリが前に出たときに用意し直し、中継に登録できたら（鍵を作り直したときも）すぐ Device の記録に載せる。受け取る側の箱も新しい鍵で登録し直す
+  - 鍵を作り直すのは、App Attest が `invalidKey` を返したときと、中継が鍵を断った（`invalid`・`conflict`）ときだけ。登録に続けて失敗したら、1 分・4 分・16 分…（最長 1 日）おいてから試す（App Attest の証明を何度も作らない）
+- 時刻を決めた一枚の予約を、中継に預けられなかったとき（相手の箱がまだ無い・相手がまだこの端末の鍵を知らない・届かなかった）は、控えておいて、アプリが前に出たとき・知らせが届いたとき・相手の鍵が変わったときに預け直す。時刻がもう来ていれば、ふだんの投函と同じに知らせる（1日より前のものは諦める）
+- 取り消した一枚の通知（投函とスタンプ）と、解除したふたりの通知は、通知センターからも消す（F-8）。取り消しの知らせでアプリが起きたときと、iCloud から消えたと分かったとき
+- iCloud への保存が失敗した一枚は（中継には保存と同時に頼んでいるので、相手には知らせだけが届いている）、取り消しの知らせを送って相手の通知を消させる。もう一度送れば、また知らせる
+- ウィジェットで押した ♡ は、押してから 5 分のうちにアプリが動いたときだけ知らせる（何時間も前の ♡ が、いま押したように届かないように）
 - 中継の場所は `Config/Base.xcconfig` の `RELAY_HOST_Debug`（開発用の中継）と `RELAY_HOST_Release`（本番の中継）。空のあいだは中継を使わず、いままでどおり iCloud の知らせだけで動く
   - `https://` を付けないホスト名だけを書く（xcconfig では `//` から後ろがコメントになるため）
   - 手元の `wrangler dev` で試すときは、`Config/Secrets.xcconfig`（.gitignore 済み）に `RELAY_HOST_Debug = localhost:8787` と書く。シミュレータから Mac の localhost に届く
@@ -160,6 +166,7 @@ npm run deploy:production
 - 出てきた URL（`https://inkling-relay-dev.<アカウント>.workers.dev` と `https://inkling-relay.<アカウント>.workers.dev`）を控える
 - URL は秘密ではない。アプリが読む先として、`Config/Base.xcconfig` の `RELAY_HOST_Debug` に開発用の、`RELAY_HOST_Release` に本番のホスト名（`https://` を付けない）を書き、作業ブランチから develop への PR でコミットする
   - 書くまでは、アプリは中継を使わない（設定の「通知」も出ない）
+  - `RELAY_HOST_Release` を書く PR で、`CHANGELOG.md` に「相手が絵や返事を送ると、通知でお知らせします（設定で切れます）」を足す。空のまま出す版の変更点には書かない（事実と違うため）
 
 ### 5. デプロイを確かめる
 
@@ -173,6 +180,8 @@ curl -i https://inkling-relay.<アカウント>.workers.dev/live                
 - ログにトークンや鍵の ID が出ていないことも見る（T-17。長い並びは `[伏せ字]` になる）
 
 ### 6. 通知サービス拡張の Bundle ID を登録する（アプリ側の PR を develop に入れる前に）
+
+2026-12-06 に登録した（iCloud のコンテナと App Groups も付けた）。作り直すときのために、手順を残す。
 
 アプリ側の PR で、通知サービス拡張（`com.iam74k4.Inkling.Notifications`）が増えた。CI の書き出しは自動署名でも Bundle ID の登録や
 Capability の変更をしないので、登録しないまま develop に入れると、release.yml が TestFlight へ送る段階でプロファイルを作れずに止まる。
@@ -191,12 +200,21 @@ Capability の変更をしないので、登録しないまま develop に入れ
 2. Workers のログ（production）に `attest.registered source=attest` が出て、`attest.invalid` が出ていないこと
 3. 送り合って、通知が届くこと（`docs/device-test.md` の「中継ができてから」）
 
+App Attest のエンタイトルメント（`com.apple.developer.devicecheck.appattest-environment`）は付けていない。
+Apple の資料（[Preparing to use the app attest service](https://developer.apple.com/documentation/devicecheck/preparing-to-use-the-app-attest-service)）では、
+付けなければ開発中は開発環境を使い、TestFlight・App Store で配ったアプリは、付け方によらず本番環境になる。付けるのは「開発中に本番環境を使いたいとき」だけ。
+中継の env（開発用は開発環境、本番用は本番環境）もこれに合わせてある。実機ではまだ確かめていない。
+2 で `attest.registered` が出ず、アプリのログ（Console.app の `Relay`）に「鍵を登録できませんでした」が続くときは、
+Identifiers の `com.iam74k4.Inkling` で「App Attest」に印を付けてプロファイルを作り直し、もう一度試す。
+
 ## まだ確かめていないこと
 
 - Workers の fetch から APNs（HTTP/2）に届くか。上の 5 で確かめる
 - 本物の App Attest の証明の大きさ。資料では、本番で要求が 5KB を超えた例がある。`/attest` だけ本文の上限を 48KB にしたので、収まるはず
 - Cloudflare が箱をまたいで APNs への接続を使い回すか。分からないので、JWT は全部の箱で同じものを使う（上の「APNs の JWT」）
 - 本番の App Attest の証明が通るか。上の 7 で確かめる（テストでは、テストの中で作った CA で、同じ形を確かめただけ）
+- App Attest のエンタイトルメントと App ID の「App Attest」が無くても、実機で `attestKey` が通るか。資料では要らないが、上の 7 で確かめる
+- アプリが裏で起こされたとき（取り消しの知らせ）に、通知センターの通知を消せるか
 - 実機どうしで、送ってから通知・画面・ウィジェットが変わるまでの秒数（R-6）
 - アプリ側は、シミュレータでビルドとテスト（`make ci`）が通るところまで。中継につないで、通知が届き、通知サービス拡張が文と絵を書き直すところは、
   中継のデプロイ（上の 4）のあとで `docs/device-test.md` の「中継ができてから」に沿って確かめる

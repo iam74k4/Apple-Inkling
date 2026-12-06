@@ -101,11 +101,15 @@ actor CloudSync: CKSyncEngineDelegate {
     private var relayAllowed: [String]?
     /// 中継への受け取る側の登録を、順に渡すための最後の頼み。
     private var relayAllowedTask: Task<Void, Never>?
+    /// 時刻を決めて送ったのに、中継に予約を預けられなかった一枚（要件 T-38）。
+    /// 相手の箱がまだ無い・相手がまだこの端末の鍵を知らない・中継に届かなかった、など。あとで預け直す。
+    private var unscheduled: Set<UUID>
 
     private static let meKey = "cloudUserRecordName"
     private static let deviceKey = "cloudDeviceID"
     private static let profileKey = "cloudProfile"
     private static let relayKeyKey = "cloudRelayKeyID"
+    private static let unscheduledKey = "cloudRelayUnscheduled"
 
     init() {
         if let identifier = Bundle.main.object(forInfoDictionaryKey: "InklingCloudContainer") as? String,
@@ -128,6 +132,7 @@ actor CloudSync: CKSyncEngineDelegate {
         }
         me = defaults.string(forKey: Self.meKey)
         relayKeyID = defaults.string(forKey: Self.relayKeyKey)
+        unscheduled = Set((defaults.stringArray(forKey: Self.unscheduledKey) ?? []).compactMap(UUID.init(uuidString:)))
         profile = defaults.data(forKey: Self.profileKey).flatMap { try? JSONDecoder().decode(CloudProfile.self, from: $0) }
             ?? CloudProfile(name: "", widgetSizes: [:])
         for group in GroupStore.standard?.load() ?? [] {
@@ -176,6 +181,7 @@ actor CloudSync: CKSyncEngineDelegate {
                 log.error("取りに行けませんでした: \(error.localizedDescription, privacy: .public)")
             }
         }
+        retryRelaySchedules()
     }
 
     func snapshot() -> CloudSnapshot {
@@ -240,8 +246,8 @@ actor CloudSync: CKSyncEngineDelegate {
         engine.state.add(pendingRecordZoneChanges: [.saveRecord(CloudRecords.doodleRecordID(doodle.id, in: group.zoneID))])
         // iCloud への保存と同時に、中継に知らせを頼む（要件 R-5・T-7）。時刻を決めた一枚は、その時刻まで中継に預ける（要件 T-38）。
         let keys = relayKeys(for: group)
-        if let deliverAt = doodle.meta.deliverAt, doodle.meta.isWaiting(at: .now) {
-            Task { await RelayClient.shared.schedule(groupID: group.id, record: doodle.id.uuidString, at: deliverAt, to: keys) }
+        if doodle.meta.isWaiting(at: .now) {
+            scheduleRelay(doodle, in: group)
         } else {
             Task { await RelayClient.shared.notify(.post, groupID: group.id, record: doodle.id.uuidString, to: keys) }
         }
@@ -261,6 +267,7 @@ actor CloudSync: CKSyncEngineDelegate {
     /// 取り消しを相手に知らせる（通知は出さず、相手のアプリを起こしてウィジェットを直させる。要件 F-8・T-7）。
     /// まだ届いていない一枚は、中継の予約も消す（要件 T-38）。まとめて消したときは、知らせは1つにまとめる（中継も 30 秒でまとめる）。
     private func relayDeletion(of doodles: [StoredDoodle], in group: CloudGroup) {
+        setUnscheduled(Set(doodles.map(\.id)), false)
         let keys = relayKeys(for: group)
         guard let last = doodles.last, !keys.isEmpty else { return }
         let waiting = doodles.filter { $0.meta.isWaiting(at: .now) }.map(\.id)
@@ -334,7 +341,8 @@ actor CloudSync: CKSyncEngineDelegate {
             apply(change, in: group, engine: engine)
             doodleIDs.insert(change.reaction.doodleID)
             // ウィジェットの ♡ は、アプリが次に動いたこのときに知らせる（ウィジェットは中継の鍵を使えないため）。
-            if change.added {
+            // 押してから時間がたったものは知らせない（何時間も前の ♡ が、いま押したように届かないように）。
+            if Self.shouldNotifyStamp(change, now: .now) {
                 let keys = relayKeys(for: group)
                 let record = change.reaction.id
                 Task { await RelayClient.shared.notify(.stamp, groupID: group.id, record: record, to: keys) }
@@ -343,6 +351,13 @@ actor CloudSync: CKSyncEngineDelegate {
         }
         reactionsChanged(for: doodleIDs)
         for engine in touched { await sendNow(engine) }
+    }
+
+    /// ウィジェットで押した ♡ を、いま中継で知らせるか。付けたもので、押してから stampNoticeWindow のうちだけ。
+    static let stampNoticeWindow: TimeInterval = 5 * 60
+
+    static func shouldNotifyStamp(_ change: ReactionChange, now: Date) -> Bool {
+        change.added && now.timeIntervalSince(change.at) < stampNoticeWindow
     }
 
     private func apply(_ change: ReactionChange, in group: CloudGroup, engine: CKSyncEngine) {
@@ -570,12 +585,14 @@ actor CloudSync: CKSyncEngineDelegate {
             for modification in changes.modifications where modification.record.recordType == CloudRecords.reactionType {
                 if let id = (modification.record[ReactionRecord.Field.doodleID] as? String).flatMap(UUID.init(uuidString:)) { reacted.insert(id) }
             }
+            var removedDoodles: Set<UUID> = []
             for deletion in changes.deletions {
                 switch deletion.recordType {
                 case CloudRecords.doodleType:
                     if let id = CloudRecords.doodleID(of: deletion.recordID) {
                         try? history?.remove(id)
                         reactions?.removeAll { $0.doodleID == id }
+                        removedDoodles.insert(id)
                     }
                 case CloudRecords.reactionType:
                     let name = deletion.recordID.recordName
@@ -593,6 +610,10 @@ actor CloudSync: CKSyncEngineDelegate {
             saveSystemFields()
             changed()
             if !reacted.isEmpty { reactionsChanged(for: reacted) }
+            // 相手が取り消した一枚の通知を、通知センターからも消す（要件 F-8）。
+            if !removedDoodles.isEmpty {
+                Task { await DeliveredNotes.remove(doodleIDs: removedDoodles) }
+            }
 
         case .sentRecordZoneChanges(let sent):
             handleSent(sent, engine: syncEngine)
@@ -740,6 +761,11 @@ actor CloudSync: CKSyncEngineDelegate {
                 // 一枚なら「送れなかった」の印を付ける。綴りの絵を長押しして、もう一度送れる。
                 if let id = CloudRecords.doodleID(of: recordID), history?.contains(id) == true {
                     failed?.insert(id)
+                    // 中継には保存と同時に知らせを頼んでいるので、相手には「絵が届きました」だけが届いている。
+                    // 取り消しの知らせを送り、相手の通知を消させる（予約も消す）。もう一度送ったら、また知らせる（要件 R-5・F-8）。
+                    if let group = groups[zoneName], let doodle = history?.load(id) {
+                        relayDeletion(of: [doodle], in: group)
+                    }
                 }
             }
         }
@@ -857,6 +883,11 @@ actor CloudSync: CKSyncEngineDelegate {
             if !stale.isEmpty { engine.state.remove(pendingRecordZoneChanges: stale) }
         }
         if group.isPaired, let newNotice, !leaving.contains(zoneName) { notice = newNotice }
+        // 解除したふたりの通知を、通知センターに残さない（要件 F-8・T-18）。
+        if group.isPaired {
+            let groupID = group.id
+            Task { await DeliveredNotes.remove(groupIDs: [groupID]) }
+        }
         saveGroups()
         saveSystemFields()
         changed()
@@ -956,6 +987,64 @@ actor CloudSync: CKSyncEngineDelegate {
             await previous?.value
             await RelayClient.shared.setAllowed(keys)
         }
+        // 相手の鍵が分かった・変わった。預けられなかった予約を、新しい宛先で預け直す（要件 T-38）。
+        retryRelaySchedules()
+    }
+
+    /// 時刻を決めた一枚の知らせを中継に預ける（要件 T-38）。預けられなかった宛先があれば控えて、あとで預け直す。
+    private func scheduleRelay(_ doodle: StoredDoodle, in group: CloudGroup) {
+        guard let deliverAt = doodle.meta.deliverAt else { return }
+        let keys = relayKeys(for: group)
+        // 相手の鍵がまだ分からない（相手のアプリが前の版・中継につながっていない）。分かったら預ける。
+        guard !keys.isEmpty else {
+            if RelayConfig.baseURL != nil { setUnscheduled([doodle.id], true) }
+            return
+        }
+        let id = doodle.id
+        Task {
+            let failed = await RelayClient.shared.schedule(groupID: group.id, record: id.uuidString, at: deliverAt, to: keys)
+            self.setUnscheduled([id], !failed.isEmpty)
+        }
+    }
+
+    /// 預けられなかった予約を、預け直す（アプリが前に出たとき・知らせが届いたとき・相手の鍵が変わったとき）。
+    /// 時刻がもう来ていれば、ふだんの投函と同じに知らせる（遅れても、届いたことは伝える）。1日より前のものは諦める。
+    private func retryRelaySchedules() {
+        guard !unscheduled.isEmpty, me != nil else { return }
+        for id in unscheduled {
+            guard let doodle = history?.load(id), doodle.meta.isMine(me: me),
+                  let group = group(id: doodle.meta.groupID)
+            else {
+                setUnscheduled([id], false)
+                continue
+            }
+            switch Self.retryPlan(for: doodle.meta, now: .now) {
+            case .schedule:
+                scheduleRelay(doodle, in: group)
+            case .notify:
+                setUnscheduled([id], false)
+                let keys = relayKeys(for: group)
+                Task { await RelayClient.shared.notify(.post, groupID: group.id, record: id.uuidString, to: keys) }
+            case .drop:
+                setUnscheduled([id], false)
+            }
+        }
+    }
+
+    enum RetryPlan: Equatable { case schedule, notify, drop }
+
+    /// 預けられなかった予約をどうするか。まだ時刻前なら預け直す。時刻が来て1日のうちなら知らせる。それより前なら諦める。
+    static func retryPlan(for meta: DoodleMeta, now: Date) -> RetryPlan {
+        guard let deliverAt = meta.deliverAt else { return .drop }
+        if meta.isWaiting(at: now) { return .schedule }
+        return now.timeIntervalSince(deliverAt) < 24 * 60 * 60 ? .notify : .drop
+    }
+
+    private func setUnscheduled(_ ids: Set<UUID>, _ on: Bool) {
+        let updated = on ? unscheduled.union(ids) : unscheduled.subtracting(ids)
+        guard updated != unscheduled else { return }
+        unscheduled = updated
+        UserDefaults.standard.set(updated.map(\.uuidString).sorted(), forKey: Self.unscheduledKey)
     }
 
     /// ウィジェットの ♡ ボタンが iCloud に直に書くための手がかりを App Group に置く（変わったときだけ）。

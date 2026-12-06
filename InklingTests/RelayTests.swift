@@ -1,5 +1,6 @@
 import CloudKit
 import CryptoKit
+import DeviceCheck
 import Foundation
 import PencilKit
 import Testing
@@ -158,5 +159,101 @@ struct RelaySigningTests {
         var expected = Data([0xA2, 0x69]) + Data("signature".utf8) + Data([0x58, 70]) + signature
         expected += Data([0x71]) + Data("authenticatorData".utf8) + Data([0x58, 37]) + authData
         #expect(cbor == expected)
+    }
+}
+
+/// #17 のレビューで直したところ（要件 T-3・T-15・T-38・F-8・R-5・F-20）。
+struct RelayReviewTests {
+    private let keys = ["a", "b", "c"]
+
+    private func reply(_ results: [String: String]) -> Data {
+        try! JSONEncoder().encode(["results": results])
+    }
+
+    @Test func 予約を預けられなかった宛先だけを返す() {
+        let data = reply(["a": "scheduled", "b": "unknown", "c": "too-far"])
+        #expect(RelayClient.unsettled(status: 202, reply: data, keys: keys) == ["b", "c"])
+    }
+
+    @Test func 時刻が来ていてすぐ送ったものは預けられたとみなす() {
+        let data = reply(["a": "sent", "b": "queued", "c": "retrying"])
+        #expect(RelayClient.unsettled(status: 202, reply: data, keys: keys).isEmpty)
+    }
+
+    @Test func 返事が読めない予約は全部の宛先を預け直す() {
+        #expect(RelayClient.unsettled(status: 0, reply: Data(), keys: keys) == keys)
+        #expect(RelayClient.unsettled(status: 429, reply: Data(#"{"error":"limited"}"#.utf8), keys: keys) == keys)
+        #expect(RelayClient.unsettled(status: 202, reply: Data("x".utf8), keys: keys) == keys)
+        // 返事に無い宛先も預け直す。
+        #expect(RelayClient.unsettled(status: 202, reply: reply(["a": "scheduled"]), keys: keys) == ["b", "c"])
+    }
+
+    @Test func 鍵を捨てるのは中継が鍵を断ったときだけ() {
+        #expect(RelayClient.rejectsKey(status: 400, reply: Data(#"{"result":"invalid"}"#.utf8)))
+        #expect(RelayClient.rejectsKey(status: 409, reply: Data(#"{"result":"conflict"}"#.utf8)))
+        #expect(!RelayClient.rejectsKey(status: 400, reply: Data(#"{"result":"no-challenge"}"#.utf8)))
+        #expect(!RelayClient.rejectsKey(status: 403, reply: Data(#"{"result":"dev-not-allowed"}"#.utf8)))
+        #expect(!RelayClient.rejectsKey(status: 503, reply: Data()))
+    }
+
+    @Test func 登録に続けて失敗したら間をあけて試す() {
+        #expect(RelayClient.registerCooldown(failures: 0) == 0)
+        #expect(RelayClient.registerCooldown(failures: 1) == 0)
+        #expect(RelayClient.registerCooldown(failures: 2) == 60)
+        #expect(RelayClient.registerCooldown(failures: 3) == 240)
+        #expect(RelayClient.registerCooldown(failures: 30) == 24 * 60 * 60)
+    }
+
+    @Test func 鍵を作り直すのはinvalidKeyのときだけ() {
+        #expect(RelaySigner.isInvalidKey(.invalidKey))
+        #expect(!RelaySigner.isInvalidKey(.invalidInput))
+        #expect(!RelaySigner.isInvalidKey(.serverUnavailable))
+    }
+
+    @Test func 取り消した一枚と解除したふたりの通知を選ぶ() {
+        let group = UUID(), other = UUID(), doodle = UUID(), kept = UUID()
+        let delivered: [(identifier: String, note: RelayNote?)] = [
+            ("post", RelayNote(kind: .post, groupID: group, record: doodle.uuidString)),
+            ("stamp", RelayNote(kind: .stamp, groupID: group, record: StoredReaction.recordName(doodleID: doodle, kind: .heart, fromID: "_you"))),
+            ("kept", RelayNote(kind: .post, groupID: group, record: kept.uuidString)),
+            ("other", RelayNote(kind: .post, groupID: other, record: UUID().uuidString)),
+            ("plain", nil),
+        ]
+        #expect(DeliveredNotes.identifiers(in: delivered, doodleIDs: [doodle], groupIDs: []) == ["post", "stamp"])
+        #expect(DeliveredNotes.identifiers(in: delivered, doodleIDs: [], groupIDs: [other]) == ["other"])
+        #expect(DeliveredNotes.identifiers(in: delivered, doodleIDs: [], groupIDs: []).isEmpty)
+    }
+
+    @Test func ウィジェットの古いハートは知らせない() {
+        let now = Date()
+        let reaction = StoredReaction(doodleID: UUID(), kind: .heart, fromID: "_me", groupID: UUID(), createdAt: now)
+        let fresh = ReactionChange(reaction: reaction, added: true, at: now.addingTimeInterval(-60), sent: true)
+        let stale = ReactionChange(reaction: reaction, added: true, at: now.addingTimeInterval(-10 * 60), sent: true)
+        let removed = ReactionChange(reaction: reaction, added: false, at: now, sent: true)
+        #expect(CloudSync.shouldNotifyStamp(fresh, now: now))
+        #expect(!CloudSync.shouldNotifyStamp(stale, now: now))
+        #expect(!CloudSync.shouldNotifyStamp(removed, now: now))
+    }
+
+    @Test func 預けられなかった予約の扱い() {
+        let now = Date()
+        func meta(deliverAt: Date?) -> DoodleMeta {
+            DoodleMeta(id: UUID(), from: "自分", fromID: "_me", sentAt: now.addingTimeInterval(-3600), shape: .small,
+                       canvasWidth: 170, canvasHeight: 170, deliverAt: deliverAt)
+        }
+        #expect(CloudSync.retryPlan(for: meta(deliverAt: now.addingTimeInterval(3600)), now: now) == .schedule)
+        #expect(CloudSync.retryPlan(for: meta(deliverAt: now.addingTimeInterval(-3600)), now: now) == .notify)
+        #expect(CloudSync.retryPlan(for: meta(deliverAt: now.addingTimeInterval(-2 * 24 * 3600)), now: now) == .drop)
+        #expect(CloudSync.retryPlan(for: meta(deliverAt: nil), now: now) == .drop)
+    }
+
+    @MainActor @Test func 押した通知の開く予定は少しの間だけ持つ() {
+        let url = URL(string: "inkling://doodle/\(UUID().uuidString)")!
+        let pushed = Date()
+        NotificationRouter.open(url, at: pushed)
+        #expect(NotificationRouter.current(now: pushed.addingTimeInterval(5)) == url)
+        #expect(NotificationRouter.current(now: pushed.addingTimeInterval(NotificationRouter.lifetime + 1)) == nil)
+        // 期限を過ぎたら捨てたので、そのあとは時刻を戻しても出てこない。
+        #expect(NotificationRouter.current(now: pushed) == nil)
     }
 }

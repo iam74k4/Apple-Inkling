@@ -44,6 +44,7 @@ struct RelayInbox: Codable, Equatable, Sendable {
 /// 宛先は相手の App Attest の鍵の ID。通るのは用件・グループの ID・記録の名前だけ（要件 T-8）。
 /// 頼みは1つずつ順に送る（App Attest のカウンタが、送った順に中継へ届くように）。
 /// うまくいかなかった知らせは送り直さない。iCloud の知らせ（CKSyncEngine）が、遅れても届けるため。
+/// 時刻を決めた一枚の予約だけは、預けられなかった宛先を返し、CloudSync があとで預け直す（その時刻の知らせは iCloud では来ないため）。
 actor RelayClient {
     static let shared = RelayClient()
 
@@ -59,10 +60,15 @@ actor RelayClient {
     private var registeredThisLaunch = false
     /// 頼みを順に送るための、いちばん後ろの頼み。
     private var tail: Task<Void, Never>?
+    /// 鍵を中継に登録できたときに呼ぶ（AppDelegate が、鍵の ID を Device の記録に載せる。要件 T-3）。
+    /// 起動のときに中継へ届かなかった・途中で鍵を作り直した、という場合も、相手にすぐ伝わるように。
+    private var keyObserver: (@Sendable (String) async -> Void)?
 
     private static let keyIDKey = "relayKeyID"
     private static let keyHostKey = "relayKeyHost"
     private static let inboxKey = "relayInbox"
+    private static let registerFailuresKey = "relayRegisterFailures"
+    private static let registerFailedAtKey = "relayRegisterFailedAt"
     static let alertsKey = "relayAlerts"
 
     init(base: URL? = RelayConfig.baseURL, session: URLSession = .shared, defaults: UserDefaults = .standard) {
@@ -81,6 +87,11 @@ actor RelayClient {
     func prepare() async -> String? {
         guard isEnabled else { return nil }
         return await serial { await self.ensureKey() }
+    }
+
+    /// 鍵を登録できたときに呼ぶ先を決める（AppDelegate。要件 T-3）。
+    func observeKey(_ observer: @escaping @Sendable (String) async -> Void) {
+        keyObserver = observer
     }
 
     // MARK: 受け取る側の登録（要件 T-31）
@@ -123,9 +134,9 @@ actor RelayClient {
 
     private func applyInbox(_ desired: RelayInbox?) async {
         if let desired {
-            guard await request("PUT", "/inbox", body: desired) == 200 else { return }
+            guard await request("PUT", "/inbox", body: desired).status == 200 else { return }
         } else {
-            let status = await request("DELETE", "/inbox", body: Optional<RelayInbox>.none)
+            let status = await request("DELETE", "/inbox", body: Optional<RelayInbox>.none).status
             guard status == 200 else { return }
         }
         registered = desired
@@ -155,6 +166,7 @@ actor RelayClient {
     }
 
     /// 投函・スタンプ・取り消し・解除を、相手の端末に知らせてもらう。iCloud への保存と同時に呼ぶ（要件 R-5）。
+    /// 届かなかった宛先があっても送り直さない（iCloud の知らせが遅れて追いつく）。
     func notify(_ kind: RelayNote.Kind, groupID: UUID, record: String, to keys: [String]) async {
         guard isEnabled, !keys.isEmpty else { return }
         let body = NotifyBody(to: keys, kind: kind.rawValue, group: groupID.uuidString, record: record)
@@ -162,10 +174,13 @@ actor RelayClient {
     }
 
     /// 時刻を決めて送った一枚の知らせを、その時刻まで中継に預ける（要件 T-38）。
-    func schedule(groupID: UUID, record: String, at date: Date, to keys: [String]) async {
-        guard isEnabled, !keys.isEmpty else { return }
+    /// 預けられなかった宛先を返す（相手の箱がまだ無い・まだ受け取ってよい相手になっていない・中継に届かなかった、など）。
+    /// 予約は iCloud の知らせでは追いつかないので、呼んだ側（CloudSync）が控えて、あとで預け直す。
+    func schedule(groupID: UUID, record: String, at date: Date, to keys: [String]) async -> [String] {
+        guard isEnabled, !keys.isEmpty else { return [] }
         let body = ScheduleBody(to: keys, group: groupID.uuidString, record: record, at: Int64(date.timeIntervalSince1970 * 1000))
-        await serial { _ = await self.request("POST", "/schedule", body: body) }
+        let (status, reply) = await serial { await self.request("POST", "/schedule", body: body) }
+        return Self.unsettled(status: status, reply: reply, keys: keys)
     }
 
     /// 時刻を決めて送った一枚を取り消したら、予約も消す（要件 T-38）。
@@ -173,6 +188,17 @@ actor RelayClient {
         guard isEnabled, !keys.isEmpty else { return }
         let body = ScheduleBody(to: keys, group: groupID.uuidString, record: record, at: nil)
         await serial { _ = await self.request("DELETE", "/schedule", body: body) }
+    }
+
+    /// 中継が預かった（か、時刻が来ていてすぐ送った）ときの返事。ほかは預け直す。
+    private static let settledResults: Set<String> = ["scheduled", "sent", "queued", "retrying"]
+
+    /// POST /schedule の返事（202 {"results": {宛先: 結果}}）から、預けられなかった宛先を読む。
+    /// 返事が読めない・202 でないときは、全部の宛先を預け直す。
+    static func unsettled(status: Int, reply: Data, keys: [String]) -> [String] {
+        struct Reply: Decodable { let results: [String: String] }
+        guard status == 202, let results = (try? JSONDecoder().decode(Reply.self, from: reply))?.results else { return keys }
+        return keys.filter { !settledResults.contains(results[$0] ?? "") }
     }
 
     // MARK: 鍵（要件 T-15）
@@ -195,9 +221,42 @@ actor RelayClient {
         }
         // この中継に登録済みならそのまま使う。中継の場所が変わった（開発用の中継を作り直した、など）ら登録し直す。
         if defaults.string(forKey: Self.keyHostKey) == base.host() { return keyID }
-        guard await register(keyID) else { return nil }
+        // 続けて断られているときは、しばらく登録を試さない（App Attest の証明を何度も作らない）。
+        let failures = defaults.integer(forKey: Self.registerFailuresKey)
+        if let failedAt = defaults.object(forKey: Self.registerFailedAtKey) as? Date,
+           Date.now.timeIntervalSince(failedAt) < Self.registerCooldown(failures: failures) {
+            return nil
+        }
+        guard await register(keyID) else {
+            defaults.set(failures + 1, forKey: Self.registerFailuresKey)
+            defaults.set(Date.now, forKey: Self.registerFailedAtKey)
+            return nil
+        }
+        defaults.removeObject(forKey: Self.registerFailuresKey)
+        defaults.removeObject(forKey: Self.registerFailedAtKey)
         defaults.set(base.host(), forKey: Self.keyHostKey)
+        keyRegistered(keyID)
         return keyID
+    }
+
+    /// 鍵を（作り直して・中継を変えて）登録できた。受け取る側の箱は鍵ごとなので、新しい鍵で登録し直す。
+    /// 鍵の ID は、相手に渡すために Device の記録に載せる（要件 T-3）。どちらも頼みの列の後ろに回す（いまの頼みを待たせない）。
+    private func keyRegistered(_ keyID: String) {
+        registered = nil
+        registeredThisLaunch = false
+        defaults.removeObject(forKey: Self.inboxKey)
+        let observer = keyObserver
+        Task {
+            await observer?(keyID)
+            await self.syncInbox()
+        }
+    }
+
+    /// 登録に続けて失敗したあと、次に試すまで待つ長さ。1回目の失敗はすぐ試し直す（鍵を作り直した直後など）。
+    /// 2回目から 1 分・4 分・16 分…と延ばし、1日で止める。
+    static func registerCooldown(failures: Int) -> TimeInterval {
+        guard failures >= 2 else { return 0 }
+        return min(60 * pow(4, Double(failures - 2)), 24 * 60 * 60)
     }
 
     private struct ChallengeBody: Encodable { let keyId: String }
@@ -226,11 +285,12 @@ actor RelayClient {
                 let attestation = try await RelaySigner.attest(keyID, challenge: challenge)
                 body = AttestBody(keyId: keyID, attestation: attestation.base64EncodedString(), challenge: text, devPublicKey: nil)
             }
-            let (_, response) = try await post(base.appending(path: "attest"), body: body)
+            let (reply, response) = try await post(base.appending(path: "attest"), body: body)
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             if status == 200 || status == 201 { return true }
             // 中継が鍵を受け付けない（別の公開鍵で登録済み・証明が通らない）。次は新しい鍵で始める。
-            if status == 400 || status == 409 { forgetKey() }
+            // challenge が古かった（no-challenge）だけなら、同じ鍵で取り直せばよい。
+            if Self.rejectsKey(status: status, reply: reply) { forgetKey() }
             log.error("鍵を登録できませんでした: \(status, privacy: .public)")
         } catch RelaySigner.Failure.invalidKey {
             forgetKey()
@@ -238,6 +298,12 @@ actor RelayClient {
             log.error("鍵を登録できませんでした: \(error.localizedDescription, privacy: .public)")
         }
         return false
+    }
+
+    /// POST /attest の断りが、鍵そのものを受け付けないものか（invalid・conflict）。no-challenge は鍵のせいではない。
+    static func rejectsKey(status: Int, reply: Data) -> Bool {
+        guard status == 400 || status == 409 else { return false }
+        return (try? JSONDecoder().decode([String: String].self, from: reply))?["result"] != "no-challenge"
     }
 
     private func forgetKey() {
@@ -249,10 +315,11 @@ actor RelayClient {
     // MARK: 送る
 
     /// アサーションを付けて頼む。中継が鍵を知らなければ（作り直した中継など）、登録し直して一度だけ送り直す。
-    private func request<Body: Encodable>(_ method: String, _ path: String, body: Body?) async -> Int {
-        guard let base else { return 0 }
+    /// 返すのは、返事の番号と本文（届かなかったときは 0 と空）。
+    private func request<Body: Encodable>(_ method: String, _ path: String, body: Body?) async -> (status: Int, reply: Data) {
+        guard let base else { return (0, Data()) }
         for attempt in 0..<2 {
-            guard let keyID = await ensureKey() else { return 0 }
+            guard let keyID = await ensureKey() else { return (0, Data()) }
             do {
                 let data = try body.map { try Self.encoder.encode($0) } ?? Data()
                 var request = URLRequest(url: base.appending(path: String(path.dropFirst())), timeoutInterval: Self.timeout)
@@ -279,15 +346,15 @@ actor RelayClient {
                 if !(200..<300).contains(status) {
                     log.error("中継が断りました: \(method, privacy: .public) \(path, privacy: .public) \(status, privacy: .public)")
                 }
-                return status
+                return (status, reply)
             } catch RelaySigner.Failure.invalidKey {
                 forgetKey()
             } catch {
                 log.error("中継に届きませんでした: \(error.localizedDescription, privacy: .public)")
-                return 0
+                return (0, Data())
             }
         }
-        return 0
+        return (0, Data())
     }
 
     /// アサーションに結びつける頼みの中身（relay/src/router.ts と同じ形：「メソッド パス\n本文」）。
@@ -389,12 +456,18 @@ enum RelaySigner {
         #endif
     }
 
+    /// 鍵を作り直すのは、鍵が使えなくなった（invalidKey）ときだけ。
+    /// invalidInput（渡した値がおかしい）などは鍵のせいではないので、作り直しても直らない。作り直すと登録が終わらなくなる。
     private static func mapErrors<T>(_ work: () async throws -> T) async throws -> T {
         do {
             return try await work()
-        } catch let error as DCError where error.code == .invalidKey || error.code == .invalidInput {
+        } catch let error as DCError where Self.isInvalidKey(error.code) {
             throw Failure.invalidKey
         }
+    }
+
+    static func isInvalidKey(_ code: DCError.Code) -> Bool {
+        code == .invalidKey
     }
 }
 
