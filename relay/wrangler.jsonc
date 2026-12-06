@@ -4,7 +4,9 @@
 // 手順は docs/relay.md。
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "inkling-relay",
+  // いちばん上の name は、どちらの env とも違う名前にしておく。--env を付け忘れて wrangler deploy しても、
+  // 本番（inkling-relay）を、vars も Durable Objects も無い設定で上書きしないように（レビューの 9）。
+  "name": "inkling-relay-no-env",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-01",
   "workers_dev": true,
@@ -22,13 +24,25 @@
         "APNS_TOPIC": "com.iam74k4.Inkling",
         "APNS_TEAM_ID": "NL9ZXK2SGR"
       },
+      "ratelimits": [
+        // IP ごとの上限（router.ts。レビューの 1・5）。namespace_id はアカウントの中で重ならない整数にする。
+        // 確かめの要らない窓口（/attest/challenge・/attest）：1分に 20 回まで
+        { "name": "OPEN_LIMITER", "namespace_id": "7101", "simple": { "limit": 20, "period": 60 } },
+        // 確かめに落ちた頼み：1分に 30 回まで
+        { "name": "FAILED_LIMITER", "namespace_id": "7102", "simple": { "limit": 30, "period": 60 } }
+      ],
       "durable_objects": {
         "bindings": [
           { "name": "DEVICES", "class_name": "DeviceObject" },
-          { "name": "INBOXES", "class_name": "InboxObject" }
+          { "name": "INBOXES", "class_name": "InboxObject" },
+          { "name": "TOKENS", "class_name": "TokenObject" }
         ]
       },
-      "migrations": [{ "tag": "v1", "new_sqlite_classes": ["DeviceObject", "InboxObject"] }]
+      "migrations": [
+        { "tag": "v1", "new_sqlite_classes": ["DeviceObject", "InboxObject"] },
+        // APNs の JWT を全部の箱で使い回すための箱（レビューの 4）。
+        { "tag": "v2", "new_sqlite_classes": ["TokenObject"] }
+      ]
     },
     // 本番：TestFlight と App Store のアプリ。シミュレータの抜け道は開けない（ALLOW_DEV_KEYS を置かない）。
     "production": {
@@ -40,13 +54,25 @@
         "APNS_TOPIC": "com.iam74k4.Inkling",
         "APNS_TEAM_ID": "NL9ZXK2SGR"
       },
+      "ratelimits": [
+        // IP ごとの上限（router.ts。レビューの 1・5）。namespace_id はアカウントの中で重ならない整数にする。
+        // 確かめの要らない窓口（/attest/challenge・/attest）：1分に 20 回まで
+        { "name": "OPEN_LIMITER", "namespace_id": "7201", "simple": { "limit": 20, "period": 60 } },
+        // 確かめに落ちた頼み：1分に 30 回まで
+        { "name": "FAILED_LIMITER", "namespace_id": "7202", "simple": { "limit": 30, "period": 60 } }
+      ],
       "durable_objects": {
         "bindings": [
           { "name": "DEVICES", "class_name": "DeviceObject" },
-          { "name": "INBOXES", "class_name": "InboxObject" }
+          { "name": "INBOXES", "class_name": "InboxObject" },
+          { "name": "TOKENS", "class_name": "TokenObject" }
         ]
       },
-      "migrations": [{ "tag": "v1", "new_sqlite_classes": ["DeviceObject", "InboxObject"] }]
+      "migrations": [
+        { "tag": "v1", "new_sqlite_classes": ["DeviceObject", "InboxObject"] },
+        // APNs の JWT を全部の箱で使い回すための箱（レビューの 4）。
+        { "tag": "v2", "new_sqlite_classes": ["TokenObject"] }
+      ]
     }
   }
 }

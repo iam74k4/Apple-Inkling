@@ -5,7 +5,8 @@
 //   RELAY_URL=https://inkling-relay-dev.<アカウント>.workers.dev npm run test:e2e
 //
 // シミュレータ向けのソフトの鍵を使うので、開発用の中継（ALLOW_DEV_KEYS=true）でだけ通る。本番の中継では 403 になるのが正しい。
-// APNs には偽のトークンで送るので、届かない（APNs は BadDeviceToken を返し、中継はその箱を捨てる）。
+// APNs には偽のトークンで送るので、届かない（APNs は BadDeviceToken を返し、中継はそのトークンを捨てる）。
+// 手元の wrangler dev で APNs の鍵を入れていなければ、JWT が作れず、送り直し（retrying）になる。
 import { describe, expect, it } from "vitest";
 import { toBase64, utf8 } from "../src/bytes";
 import { assertion, fakeDevice, FakeDevice } from "./helpers/app-attest";
@@ -36,10 +37,12 @@ describe.skipIf(!RELAY)("動いている中継", () => {
     expect((await call("PUT", "/inbox", { deviceToken: "ab".repeat(32), alerts: true, allowed: [a.keyId] }, b)).status).toBe(200);
     const sent = await call("POST", "/notify", { to: [b.keyId], kind: "post", group: GROUP, record: "E2E-TEST" }, a);
     expect(sent.status).toBe(202);
-    expect(sent.body.results).toEqual({ [b.keyId]: "sent" });
+    expect(["sent", "undeliverable", "retrying"]).toContain((sent.body.results as Record<string, string>)[b.keyId]);
     const scheduled = await call("POST", "/schedule", { to: [b.keyId], group: GROUP, record: "E2E-LATER", at: Date.now() + 60 * 60 * 1000 }, a);
-    // 偽のトークンなので、先の知らせで箱が捨てられていれば unknown になる。どちらでもよい。
-    expect(["scheduled", "unknown"]).toContain((scheduled.body.results as Record<string, string>)[b.keyId]);
+    // 偽のトークンを捨てたあとも、受け取ってよい相手と予約は残る。
+    expect(scheduled.body.results).toEqual({ [b.keyId]: "scheduled" });
+    // challenge は箱に書かずに出す（APNs の鍵が無い手元の中継では 503）。
+    expect([200, 503]).toContain((await call("POST", "/attest/challenge", { keyId: a.keyId })).status);
     expect((await call("DELETE", "/inbox", undefined, b)).status).toBe(200);
     expect((await call("GET", "/live", undefined)).status).toBe(501);
   });

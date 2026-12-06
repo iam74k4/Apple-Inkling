@@ -1,6 +1,6 @@
 // APNs の送り方（T-24）とログの伏せ字（T-17）。
 import { describe, expect, it } from "vitest";
-import { APNs, headersFor, isDeadToken, pushesFor, signJWT } from "../src/apns";
+import { APNs, headersFor, isDeadToken, pushesFor, signJWT, TokenCache } from "../src/apns";
 import { buffer, fromBase64, utf8 } from "../src/bytes";
 import { logEvent, redact } from "../src/log";
 import { derSignature } from "./helpers/app-attest";
@@ -81,6 +81,21 @@ describe("APNs の認証", () => {
     expect(calls[0]!.url).toBe(`https://api.sandbox.push.apple.com/3/device/${TOKEN}`);
     expect(calls[0]!.auth).toBe(calls[1]!.auth);
     expect(calls[2]!.auth).not.toBe(calls[1]!.auth);
+  });
+
+  it("いくつもの箱が同じ JWT の出どころを使えば、どの箱も同じ JWT で送る（レビューの 4）", async () => {
+    const { pem } = await p8();
+    const now = Date.UTC(2026, 11, 6);
+    const shared = new TokenCache({ keyId: "K", teamId: "T", privateKey: pem });
+    const auths: string[] = [];
+    const fetcher = (async (_url: string, init: RequestInit) => {
+      auths.push((init.headers as Record<string, string>).authorization!);
+      return new Response(null, { status: 200 });
+    }) as unknown as typeof fetch;
+    const config = { host: "api.push.apple.com", topic: "t", keyId: "K", teamId: "T", privateKey: pem };
+    // 箱が眠って起きるたびに APNs を作り直しても、JWT は作り直さない。
+    for (let i = 0; i < 3; i++) await new APNs(config, fetcher, () => now + i * 60_000, shared).send({ token: TOKEN, type: "alert", payload: {} });
+    expect(new Set(auths).size).toBe(1);
   });
 
   it("断られたときは、理由を返す", async () => {

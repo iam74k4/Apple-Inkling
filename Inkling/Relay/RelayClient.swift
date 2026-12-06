@@ -205,6 +205,8 @@ actor RelayClient {
     private struct AttestBody: Encodable {
         let keyId: String
         let attestation: String?
+        /// 中継がくれた challenge をそのまま返す。中継は challenge を覚えておかず、自分の署名で確かめる（relay/src/challenge.ts）。
+        let challenge: String?
         let devPublicKey: String?
     }
 
@@ -214,14 +216,15 @@ actor RelayClient {
         do {
             let body: AttestBody
             if let devPublicKey = RelaySigner.devPublicKey(keyID) {
-                body = AttestBody(keyId: keyID, attestation: nil, devPublicKey: devPublicKey.base64EncodedString())
+                body = AttestBody(keyId: keyID, attestation: nil, challenge: nil, devPublicKey: devPublicKey.base64EncodedString())
             } else {
                 let (data, response) = try await post(base.appending(path: "attest/challenge"), body: ChallengeBody(keyId: keyID))
                 guard (response as? HTTPURLResponse)?.statusCode == 200,
-                      let challenge = Data(base64Encoded: try JSONDecoder().decode(ChallengeReply.self, from: data).challenge)
+                      let text = try? JSONDecoder().decode(ChallengeReply.self, from: data).challenge,
+                      let challenge = Data(base64Encoded: text)
                 else { return false }
                 let attestation = try await RelaySigner.attest(keyID, challenge: challenge)
-                body = AttestBody(keyId: keyID, attestation: attestation.base64EncodedString(), devPublicKey: nil)
+                body = AttestBody(keyId: keyID, attestation: attestation.base64EncodedString(), challenge: text, devPublicKey: nil)
             }
             let (_, response) = try await post(base.appending(path: "attest"), body: body)
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -261,9 +264,17 @@ actor RelayClient {
                 request.setValue(assertion.base64EncodedString(), forHTTPHeaderField: "x-inkling-assertion")
                 let (reply, response) = try await session.data(for: request)
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-                if status == 401, attempt == 0, Self.isUnknownKey(reply) {
-                    defaults.removeObject(forKey: Self.keyHostKey)
-                    continue
+                if status == 401, attempt == 0 {
+                    switch Self.errorCode(reply) {
+                    case "unknown":
+                        defaults.removeObject(forKey: Self.keyHostKey)
+                        continue
+                    case "stale":
+                        // カウンタが進んでいない（前の頼みと届く順が入れ替わった）。アサーションを作り直して一度だけ送り直す。
+                        continue
+                    default:
+                        break
+                    }
                 }
                 if !(200..<300).contains(status) {
                     log.error("中継が断りました: \(method, privacy: .public) \(path, privacy: .public) \(status, privacy: .public)")
@@ -284,8 +295,9 @@ actor RelayClient {
         Data("\(method) \(path)\n".utf8) + body
     }
 
-    private static func isUnknownKey(_ data: Data) -> Bool {
-        (try? JSONDecoder().decode([String: String].self, from: data))?["error"] == "unknown"
+    /// 中継の断りの理由（{"error": "..."}）。
+    static func errorCode(_ data: Data) -> String? {
+        (try? JSONDecoder().decode([String: String].self, from: data))?["error"]
     }
 
     /// 中継の返事を待つ長さ。知らせは急ぎだが、届かなくても iCloud の知らせが追いつく。

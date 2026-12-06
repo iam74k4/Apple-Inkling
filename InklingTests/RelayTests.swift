@@ -135,6 +135,13 @@ struct RelaySigningTests {
         #expect(String(decoding: data, as: UTF8.self) == "POST /notify\n{\"kind\":\"post\"}")
     }
 
+    @Test func 中継の断りの理由を読む() {
+        // stale はカウンタの入れ替わり（作り直して送り直す）、unknown は中継が鍵を知らない（登録し直す）。
+        #expect(RelayClient.errorCode(Data(#"{"error":"stale"}"#.utf8)) == "stale")
+        #expect(RelayClient.errorCode(Data(#"{"error":"unknown"}"#.utf8)) == "unknown")
+        #expect(RelayClient.errorCode(Data("not json".utf8)) == nil)
+    }
+
     @Test func 開発用の鍵のauthenticatorDataはAppAttestと同じ並び() {
         let authData = DevSigner.authenticatorData(appID: "TEAM.com.example.App", counter: 0x0102_0304)
         #expect(authData.count == 37)
