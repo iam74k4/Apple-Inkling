@@ -47,6 +47,8 @@ extension PairingScreen {
                 }
             }
             .disabled(working)
+            // 小さい機種ではキーボードが「招待する」を隠すので、なぞるだけでキーボードを下げられるようにする。
+            .scrollDismissesKeyboard(.immediately)
             .overlay {
                 if working { ProgressView() }
             }
@@ -107,9 +109,16 @@ extension PairingScreen {
         @ViewBuilder
         private var startSections: some View {
             Section {
-                PairingIllustration()
-                    .frame(maxWidth: .infinity)
-                    .listRowBackground(Color.clear)
+                VStack(spacing: 4) {
+                    PairingIllustration()
+                    // 何が起きるかを一言で（要件 F-22）。
+                    Text("描いた絵が、相手のホーム画面に届きます。")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity)
+                .listRowBackground(Color.clear)
             }
 
             Section { nameRow }
@@ -129,6 +138,10 @@ extension PairingScreen {
                 .disabled(!canStart)
                 .listRowBackground(Color.clear)
                 .listRowInsets(EdgeInsets())
+            } footer: {
+                // 招待すると何が要るかを先に伝える（登録は要らない・相手は1人）。
+                Text("できたリンクを相手に送ります。つながるのは、ふたりだけです。登録は要りません（iCloud を使います）。")
+                    .padding(.top, 8)
             }
 
             Section {
@@ -202,6 +215,8 @@ extension PairingScreen {
             } header: {
                 // 一度だけ使えるリンク（参加できるのは1人）。待っている間だけ砂時計を出す。
                 Label("相手を待っています", systemImage: "hourglass")
+            } footer: {
+                Text("このリンクで参加できるのは、最初の1人だけです。相手が開くと、宛先が相手の名前に変わります。")
             }
 
             Section {

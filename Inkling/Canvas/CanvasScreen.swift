@@ -23,6 +23,8 @@ struct CanvasScreen: View {
     @State private var paperFrame: CGRect = .zero
     @State private var showingSettings = false
     @State private var showingPairing = false
+    /// 開いている、初めての人への案内（要件 F-22）。
+    @State private var guide: GuideStep?
     @State private var paperSize: CGSize = .zero
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -34,6 +36,10 @@ struct CanvasScreen: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 14) {
+                // 初めての人への案内。済んだものは出さないので、ふだんは何も出ない（要件 F-22）。
+                if !app.pendingGuides.isEmpty {
+                    GuideChips(steps: app.pendingGuides) { openGuide($0) }
+                }
                 RecentStrip(
                     history: history,
                     me: app.me,
@@ -62,6 +68,9 @@ struct CanvasScreen: View {
                     .padding(.horizontal, 16)
                     .padding(.bottom, 8)
             }
+            // この画面はキーボードに合わせて縮めない。文字を打つのはシートの中だけで、紙や道具の帯が動く必要がない。
+            // 縮めると、小さい機種（SE）では文字のシートの後ろで紙が 35pt 四方ほどまで縮んでから戻る（要件 F-15・J-8）。
+            .ignoresSafeArea(.keyboard)
             .sensoryFeedback(.success, trigger: postCount)
             .sheet(item: $replaying) { doodle in
                 ReplayScreen(doodle: doodle)
@@ -75,6 +84,14 @@ struct CanvasScreen: View {
             }
             .sheet(isPresented: $showingPairing) {
                 PairingScreen()
+            }
+            .sheet(item: $guide) { step in
+                GuideSheet(step: step)
+                    .presentationDetents([.medium])
+            }
+            // 招待の画面を一度開いたら、招待の案内はもう出さない（どの入口から開いても）。
+            .onChange(of: showingPairing) { _, showing in
+                if showing { app.markGuideSeen(.invite) }
             }
             .sheet(isPresented: $pickingTime) {
                 DeliveryTimeSheet(initial: app.partnerMorning() ?? .now.addingTimeInterval(60 * 60), partnerTimeZone: app.partnerTimeZone()) { date in
@@ -197,11 +214,19 @@ struct CanvasScreen: View {
                     .frame(width: size.width, height: size.height)
                     .overlay {
                         if !model.hasContent {
-                            Image(systemName: "hand.draw")
-                                .font(.system(size: 34, weight: .light))
-                                .foregroundStyle(Color(uiColor: Palette.note).opacity(0.6))
-                                .allowsHitTesting(false)
-                                .accessibilityHidden(true)
+                            VStack(spacing: 10) {
+                                Image(systemName: "hand.draw")
+                                    .font(.system(size: 34, weight: .light))
+                                    .foregroundStyle(Color(uiColor: Palette.note).opacity(0.6))
+                                    .accessibilityHidden(true)
+                                // まだ1枚も無い間だけ、送り方を一言で出す（要件 F-22）。
+                                if history.items.isEmpty {
+                                    Text("指で描いて、紙飛行機で送る")
+                                        .font(.footnote)
+                                        .foregroundStyle(Color(uiColor: Palette.note))
+                                }
+                            }
+                            .allowsHitTesting(false)
                         }
                     }
                     .overlay(alignment: .topLeading) {
@@ -416,6 +441,20 @@ struct CanvasScreen: View {
         )
     }
 
+    /// 案内を押したとき。ウィジェットと朝の手紙は説明を出し、招待は招待の画面を開く。
+    private func openGuide(_ step: GuideStep) {
+        switch step {
+        case .widget:
+            // 置くまで出し続ける（置いたら、アプリに戻ったときに消える）。
+            guide = step
+        case .invite:
+            showingPairing = true
+        case .morning:
+            guide = step
+            app.markGuideSeen(.morning)
+        }
+    }
+
     /// deliverAt は、時刻を決めて送るときの届ける時刻（要件 F-21）。ひとり使いでは使わない。
     private func post(deliverAt: Date? = nil) {
         let group = group
@@ -435,6 +474,8 @@ struct CanvasScreen: View {
         if cloudGroup != nil {
             // 待たずにすぐ iCloud に送る（要件 R-5）。
             Task { await CloudSync.shared.send(doodle) }
+            // 時刻を決めて送れた人には、朝の手紙の案内はもう要らない。
+            if deliverAt != nil { app.markGuideSeen(.morning) }
         }
         postCount += 1
         fly(doodle)
