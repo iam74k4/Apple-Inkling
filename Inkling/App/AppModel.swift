@@ -48,6 +48,9 @@ final class AppModel {
     /// 通知の許可を、このアプリを開いている間にもう聞いたか。
     @ObservationIgnored private var askedNotifications = false
 
+    /// もう出さない、初めての人への案内（要件 F-22）。
+    private(set) var seenGuides: Set<GuideStep> = FirstRunGuide.loadSeen()
+
     private static let selectedKey = "selectedGroupID"
     private static let nameKey = "displayName"
     private static let morningKey = "morningMinutes"
@@ -260,5 +263,22 @@ final class AppModel {
 
     func refreshWidget() {
         WidgetFeed.refresh(groups: groups, me: me)
+    }
+
+    // MARK: 初めての人への案内（要件 F-22）
+
+    /// いま描く画面に出す案内。
+    var pendingGuides: [GuideStep] {
+        FirstRunGuide.pending(
+            widgetPlaced: placedWidgets.map { !$0.isEmpty },
+            paired: couple?.isPaired == true,
+            seen: seenGuides
+        )
+    }
+
+    /// 案内を済んだことにして、もう出さない。
+    func markGuideSeen(_ step: GuideStep) {
+        guard seenGuides.insert(step).inserted else { return }
+        FirstRunGuide.saveSeen(seenGuides)
     }
 }

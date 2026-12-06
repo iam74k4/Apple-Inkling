@@ -63,6 +63,12 @@ struct SettingsScreen: View {
                 }
 
                 Section {
+                    // ウィジェットの置き方は、描く画面の案内が消えた後も、ここからいつでも見られる（要件 F-22）。
+                    NavigationLink {
+                        GuideContent(step: .widget)
+                    } label: {
+                        Label("ウィジェットの置き方", systemImage: GuideStep.widget.symbol)
+                    }
                     Toggle(isOn: $hideWhenLocked) {
                         Label("ロック中は隠す", systemImage: "lock")
                     }
