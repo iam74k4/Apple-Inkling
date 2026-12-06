@@ -1,0 +1,152 @@
+# 中継（relay/）
+
+2026-12-06 に作った。相手の投函・スタンプ・取り消し・解除を、数秒で知らせるための中継（要件 R-2〜R-5・T-7〜T-9・T-14〜T-17・T-24・T-31・T-38）。
+Cloudflare Workers と Durable Objects で動く。コードは `relay/`、テストは `relay/test/`。
+
+所有者にしかできないこと（Cloudflare のアカウント、`wrangler` のログインとデプロイ、APNs の鍵の登録、本番の App Attest の確認）は、下の「所有者に頼むこと」にまとめた。
+鍵（.p8）やトークンは、リポジトリに入れない。
+
+## 仕組み
+
+```
+送る端末 A ──(1) iCloud に保存──────────────▶ iCloud の共有ゾーン
+          └─(1) POST /notify {to: B の鍵の ID, 用件, グループ, 記録の名前} ─▶ 中継
+                                                          │ B の箱：A から受け取ってよいか（T-31）
+                                                          │ 30 秒のまとめ（R-4）
+                                                          ▼
+                                       APNs ─▶ B の通知（通知サービス拡張が iCloud から一枚を取る）
+                                            └▶ B のウィジェットのプッシュ
+```
+
+- 宛先は、相手の端末の App Attest の鍵の ID。鍵の ID は、相手の Device の記録に載っている（T-3）
+- APNs のトークンは、受け取る端末が自分で中継に登録する（`PUT /inbox`）。トークンは相手にも iCloud にも渡さない
+  - 2026-12-06 に所有者が決めた。トークンを宛先にすると、解除した元の相手が、覚えているトークンで受け取る側の登録を横取りできてしまうため
+- 中継を通るのは、宛先の鍵の ID・用件・グループの ID・記録の名前だけ。名前や絵は通さない（T-8）。通知の文は、受け取った端末の通知サービス拡張が書く
+- 中継が持つのは、受け取る人ごとの箱（トークン・受け取ってよい相手・30 秒の窓・時刻指定の予約）と、送る人の鍵ごとの箱（App Attest の公開鍵・カウンタ・回数の上限）だけ（T-17）
+- 用件ごとの送り分け（要件の表）
+
+| 用件 | 通知 | アプリを裏で起こす | ウィジェット |
+|---|---|---|---|
+| 投函（post） | 出す | − | 送る |
+| スタンプ（stamp） | 出す | − | 送る |
+| 取り消し（delete） | 出さない | 送る | 送る |
+| 解除（unpair） | 出さない | 送る | 送る |
+
+  - 受け取る人が設定で通知を切っていれば（F-4）、投函とスタンプも「アプリを裏で起こす」にする
+  - 取り消しと解除は通知を出さないので、通知サービス拡張は動かない。アプリを裏で起こして、iCloud から取り直させ、ウィジェットの写しを直す
+- まとめ方（R-4・T-16）：受け取る人ごとに、最初の1回はすぐ送り、そこから 30 秒の窓を開く。窓の間に来た頼みは、最後の1回だけを窓の終わりに送る。送ったら、また 30 秒の窓を開く
+- 時刻指定（T-38）：`POST /schedule` で受け取る人の箱に予約を置き、Durable Objects の alarm で時刻まで待つ。時刻が来たら、ふだんの投函と同じ知らせを送り、予約を消す。取り消すと予約も消す（`DELETE /schedule`）。予約の後に解除されていれば送らない
+
+## 窓口
+
+| 窓口 | すること | 確かめ |
+|---|---|---|
+| `POST /attest/challenge` | 鍵の登録の前に、一度だけの値をもらう | なし（回数の上限だけ） |
+| `POST /attest` | App Attest の証明で鍵を登録する。開発用の中継だけは、シミュレータ向けのソフトの鍵も受け付ける（T-15） | 証明 |
+| `PUT /inbox` | 受け取る側の登録：トークン・通知を出すか・受け取ってよい相手（T-31） | アサーション |
+| `DELETE /inbox` | 受け取る側の取り消し（解除。予約もまとめて消える） | アサーション |
+| `POST /notify` | 知らせを頼む | アサーション |
+| `POST /schedule` | 時刻指定の投函の予約（T-38） | アサーション |
+| `DELETE /schedule` | 予約の取り消し。予約した本人だけが消せる | アサーション |
+| `GET /live` | 常時接続（T-36）。今回は作っていない（501 を返す） | − |
+
+- アサーションは、見出しの `x-inkling-key`（鍵の ID）と `x-inkling-assertion`（base64）で渡す。clientData は「メソッド パス\n本文」。窓口や本文を差し替えた頼みは通らない。カウンタが進んでいない頼み（使い回し）も通らない
+- 回数の上限は鍵ごとに、続けて 30 回まで、そのあとは 20 秒に1回ずつ戻る（1時間に 180 回ほど）
+- 運営が端末を止める道具（T-32）は、まだ無い。別の PR で作る
+
+## 開発用と本番用（T-24・T-15）
+
+`relay/wrangler.jsonc` の env で分ける。いつも `--env dev` か `--env production` を付ける。
+
+| | dev（`inkling-relay-dev`） | production（`inkling-relay`） |
+|---|---|---|
+| 使うアプリ | Xcode から入れたアプリ・シミュレータ | TestFlight・App Store |
+| APNs | `api.sandbox.push.apple.com` | `api.push.apple.com` |
+| App Attest | 開発環境（`appattestdevelop`） | 本番環境（`appattest`） |
+| シミュレータの抜け道 | 開ける（`ALLOW_DEV_KEYS=true`） | 開けない（`ATTEST_ENVIRONMENT=production` のときは、設定を誤っても開かない） |
+
+シミュレータでは App Attest が使えないので、開発用のビルドだけ、ソフトの鍵（CryptoKit）で同じ形のアサーションを作る。
+アプリ側の抜け道は `#if DEBUG` の中だけに置き、本番のアーカイブに入っていないことを `make archive` の検査で確かめる。
+
+## テスト
+
+```sh
+make relay-test            # npm ci → 型の確かめ → 単体のテスト
+```
+
+- 単体のテストは `relay/test/`。CBOR・証明書の鎖・証明とアサーション（テストの中で作った CA で、本物と同じ形を組み立てる）・30 秒のまとめ・受け取ってよい相手・用件ごとの送り分け・時刻指定・APNs の見出しと JWT・ログの伏せ字を見る
+- CI（`.github/workflows/build.yml`）は、まだ中継のテストを動かさない（ワークフローは所有者が見て変える決まりのため）。足すなら、`build` とは別のジョブで `make relay-test` を動かす
+- 動いている中継に窓口を通して頼んでみるテストもある（ふだんは動かさない）
+
+```sh
+cd relay
+npx wrangler dev --env dev                                # 手元で動かす（Cloudflare のアカウントは要らない）
+RELAY_URL=http://localhost:8787 npm run test:e2e           # 別のターミナルで
+```
+
+## 所有者に頼むこと
+
+### 1. Cloudflare にログインする（一度だけ）
+
+```sh
+cd relay
+npm ci
+npx wrangler login
+```
+
+- Durable Objects は SQLite のもの（`new_sqlite_classes`）を使っている。無料のプランでも使える
+
+### 2. APNs の鍵を作る（一度だけ）
+
+1. Apple Developer の「Certificates, Identifiers & Profiles」→「Keys」→「+」
+2. 「Apple Push Notifications service (APNs)」に印を付け、環境は「Sandbox & Production」にする
+3. 鍵（`AuthKey_XXXXXXXXXX.p8`）を落とし、リポジトリの外（例：`~/keys/`）に置く。鍵の ID（10 文字）を控える
+   - M1 の試し打ち（`scripts/send-widget-push.swift`）で作った鍵があれば、同じものでよい
+
+### 3. 鍵を中継に入れる（env ごとに）
+
+```sh
+cd relay
+npx wrangler secret put APNS_KEY_ID --env dev                                   # 鍵の ID を打つ
+npx wrangler secret put APNS_PRIVATE_KEY --env dev < ~/keys/AuthKey_XXXXXXXXXX.p8
+npx wrangler secret put APNS_KEY_ID --env production
+npx wrangler secret put APNS_PRIVATE_KEY --env production < ~/keys/AuthKey_XXXXXXXXXX.p8
+```
+
+- secret は Cloudflare に置かれ、リポジトリにもログにも出ない
+
+### 4. デプロイする
+
+```sh
+cd relay
+npm run deploy:dev
+npm run deploy:production
+```
+
+- 出てきた URL（`https://inkling-relay-dev.<アカウント>.workers.dev` と `https://inkling-relay.<アカウント>.workers.dev`）を控える
+- URL は秘密ではない。アプリが読む先として `Config/Base.xcconfig` の `RELAY_HOST_DEBUG`・`RELAY_HOST_RELEASE` に書いてコミットする（アプリ側の PR で足す）
+
+### 5. デプロイを確かめる
+
+```sh
+cd relay
+RELAY_URL=https://inkling-relay-dev.<アカウント>.workers.dev npm run test:e2e   # 開発用：通る
+curl -i https://inkling-relay.<アカウント>.workers.dev/live                      # 本番：501 が返る
+```
+
+- 開発用の確かめは偽のトークンで送るので、通知は届かない。Cloudflare のダッシュボードの Workers のログに `apns.sent type=alert status=400 reason=BadDeviceToken` が出ていれば、Workers から APNs に届いている（APNs は HTTP/2 だけを受け付ける。Workers の fetch で届くかは、ここで初めて分かる）
+- ログにトークンや鍵の ID が出ていないことも見る（T-17。長い並びは `[伏せ字]` になる）
+
+### 6. 本番の App Attest を確かめる（TestFlight のビルドで）
+
+本番の App Attest は、TestFlight か App Store のアプリでしか試せない（Xcode から入れたアプリは開発環境）。
+
+1. アプリ側の PR が develop に入り、TestFlight のビルドが届いたら、実機で入れて相手とつなぐ
+2. Workers のログ（production）に `attest.registered source=attest` が出て、`attest.invalid` が出ていないこと
+3. 送り合って、通知が届くこと（`docs/device-test.md` の「中継ができてから」）
+
+## まだ確かめていないこと
+
+- Workers の fetch から APNs（HTTP/2）に届くか。上の 5 で確かめる
+- 本番の App Attest の証明が通るか。上の 6 で確かめる（テストでは、テストの中で作った CA で、同じ形を確かめただけ）
+- 実機どうしで、送ってから通知・画面・ウィジェットが変わるまでの秒数（R-6）
