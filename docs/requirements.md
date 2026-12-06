@@ -157,7 +157,7 @@ R-7〜R-10・F-21 の画面の案は、Claude の Artifact「Inkling アイデ�
 - S-4 アクセシビリティ：VoiceOver では「あおい からの絵、23:05」と読ませる。5色が色の見分けにくい人にも区別できるかを、色のシミュレーションで確かめる
 - S-5 審査：審査用のペア済みの Apple ID 2つ、操作の動画、審査メモ。ひとり使い（F-13）でも試せることを書く
 - S-6 プライバシーポリシーと、App Store の「プライバシー」の欄
-- S-7 出し方：`develop` へのマージで TestFlight（審査には出ない。ふたりで試す相手には外部テストで配るので、Variable `TESTFLIGHT_EXTERNAL=true` で外部テストにも回せる形で送る）、`main` へのマージで App Store の審査に出す。ほかのアプリ（Apple-SaifuLog）と同じ仕組み（GitHub Actions・`make`・App Store Connect API）。手順と一度だけの準備は docs/release-flow.md
+- S-7 出し方：`develop` へのマージで TestFlight（App Store の審査には出ない。ふたりで試す相手には外部テストで配るので、Variable `TESTFLIGHT_EXTERNAL=true` で外部テストにも回せる形で送り、Variable `TESTFLIGHT_EXTERNAL_GROUP` の外部テストのグループ（「ふたり」）に足してベータ版 App Review に出すところまで CI で行う）、`main` へのマージで App Store の審査に出す。ほかのアプリ（Apple-SaifuLog）と同じ仕組み（GitHub Actions・`make`・App Store Connect API）。手順と一度だけの準備は docs/release-flow.md
 
 ## 試作で確かめること（M1）
 

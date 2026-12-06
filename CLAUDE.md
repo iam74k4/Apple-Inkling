@@ -8,7 +8,8 @@
 - `main` は正式に出すときだけ。`develop` から PR で入れる。ふだんの作業で `main` に PR を向けたり、直に入れたりしない
 - 作業ブランチ → `develop` は squash（PR ごとに1つのコミット）。`develop` → `main` は merge commit（squash すると履歴が分かれ、次の develop → main から毎回衝突する）
 - `develop` へのマージで TestFlight へ、`main` へのマージで App Store の審査へ、自動で出る（`.github/workflows/release.yml`。手順と一度だけの準備は docs/release-flow.md）
-- develop のビルドは、リポジトリの Variable `TESTFLIGHT_EXTERNAL=true` で外部テストにも回せる形で送っている（ふたりで試す相手を外部テストで招くため。2026-12-04 に決めた）。App Store の版には、main の実行が送ったビルドだけを紐づける（手で develop のビルドを紐づけない）
+- develop のビルドは、リポジトリの Variable `TESTFLIGHT_EXTERNAL=true` で外部テストにも回せる形で送っている（ふたりで試す相手を外部テストで招くため。2026-12-04 に決めた）。App Store の版には、main の実行が送ったビルドだけを紐づける（手で develop のビルドを紐づけない）。
+  外部テストのグループには自動配信が無いので、Variable `TESTFLIGHT_EXTERNAL_GROUP`（Inkling は「ふたり」）があれば、release.yml の beta-distribute ジョブが、そのビルドをグループに足してベータ版 App Review に出す（2026-12-06 に決めた）
 - リリースした版には TestFlight 用のビルドも送れない。リリースしたら、次の作業ブランチで `Config/Base.xcconfig` の `MARKETING_VERSION` と `CHANGELOG.md` の先頭の見出しを上げる
 - `.github/workflows/` を変える PR は、マージする前に差分を見る（develop からも App Store Connect の鍵を読めるため）
 

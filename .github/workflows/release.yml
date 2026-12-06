@@ -6,13 +6,17 @@ name: release
 #                        App Store Connect へ送る。審査には出さない（社内テスト専用のビルドは、Apple が審査にも外部テストにも
 #                        出させない）。処理が終わると、iPhone の TestFlight アプリから入れられる。
 #                        リポジトリの Variable TESTFLIGHT_EXTERNAL を true にすると、社内テスト専用の印を付けずに送り、
-#                        TestFlight の外部テストにも回せる（Inkling はふたりで試すために使う。審査に出すのは、このときも main だけ）
+#                        TestFlight の外部テストにも回せる（Inkling はふたりで試すために使う。App Store の審査に出すのは、このときも main だけ）
+#                        さらに Variable TESTFLIGHT_EXTERNAL_GROUP に外部テストのグループの名前を入れると、処理を待って
+#                        そのグループに足し、ベータ版 App Review に出す（外部テストのグループには自動配信が無いため）
 #   main へのマージ    … 同じようにアーカイブを作って送り、処理を待って、バージョンにビルドを紐づけ、審査に出す
 #
-#   upload  … 開発用の証明書を一時キーチェーンに取り込んで署名ありのアーカイブを作り、クラウド署名で
-#             書き出して App Store Connect へ送る（macOS ランナー）。送る前に、送らずに書き出して署名と
-#             エンタイトルメントを確かめる（エンタイトルメントの抜けは、mode=export の照合が通るのを確かめるまでは警告だけ）
-#   submit  … 処理の終了を待ち、バージョンにビルドを紐づけ、審査に出す（Linux。main の実行だけ）
+#   upload           … 開発用の証明書を一時キーチェーンに取り込んで署名ありのアーカイブを作り、クラウド署名で
+#                      書き出して App Store Connect へ送る（macOS ランナー）。送る前に、送らずに書き出して署名と
+#                      エンタイトルメントを確かめる（エンタイトルメントの抜けは、mode=export の照合が通るのを確かめるまでは警告だけ）
+#   submit           … 処理の終了を待ち、バージョンにビルドを紐づけ、審査に出す（Linux。main の実行だけ）
+#   beta-distribute  … 処理の終了を待ち、外部テストのグループに足し、テスト内容を入れてベータ版 App Review に出す
+#                      （Linux。testflight で TESTFLIGHT_EXTERNAL=true、かつ TESTFLIGHT_EXTERNAL_GROUP があるときだけ）
 #
 # develop と main を 1 つのワークフローにしているのは、ビルド番号を同じ実行番号の系列から付けるため（下の「アーカイブを作る」）。
 # App Store Connect は、同じ版（MARKETING_VERSION）の中でビルド番号の重複を受け付けない。TestFlight 用に別のワークフローを
@@ -85,6 +89,10 @@ jobs:
       version: ${{ steps.plan.outputs.version }}
       build: ${{ steps.archive.outputs.build }}
       uploaded: ${{ steps.upload.outputs.uploaded }}
+      # beta-distribute ジョブが足す外部テストのグループの名前。testflight で外部テストにも回せる形（社内テスト専用の
+      # 印なし）で送り、Variable TESTFLIGHT_EXTERNAL_GROUP が入っているときだけ値がある。beta-distribute ジョブの if と
+      # このジョブの Summary は、どちらもこの値で決める（下の「出す版かどうかを判定」）。
+      external_group: ${{ steps.plan.outputs.external_group }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -100,6 +108,7 @@ jobs:
         env:
           # リポジトリの Variables に置く（docs/release-flow.md の「振る舞いを変えたいとき」）。
           TESTFLIGHT_EXTERNAL: ${{ vars.TESTFLIGHT_EXTERNAL }}
+          TESTFLIGHT_EXTERNAL_GROUP: ${{ vars.TESTFLIGHT_EXTERNAL_GROUP }}
         run: |
           # バージョンの読み方は scripts/check-version.sh の 1 か所に寄せている。
           VERSION=$(./scripts/check-version.sh --print)
@@ -119,6 +128,27 @@ jobs:
             echo "INTERNAL_BUILD=YES" >> "$GITHUB_ENV"
           else
             echo "INTERNAL_BUILD=NO" >> "$GITHUB_ENV"
+          fi
+          # 外部テストのグループに足してベータ版 App Review に出す（beta-distribute ジョブ）のは、testflight で外部テストにも
+          # 回せる形で送るときだけ。main のビルド（submit / upload）は App Store の審査の側で扱うので、ここでは配らない。
+          # グループの名前は、ここ（Environment を解決したあと）で読んだ値を出力にし、beta-distribute ジョブの if と
+          # アップロードの Summary の両方がそれを見る。job の if で vars を直に読むと、リポジトリの Variables しか見えず、
+          # Environment「release」の側に置いた値では、Summary は「足します」と言うのにジョブは黙って飛ばされる。
+          if [ "$MODE" = testflight ] && [ "$TESTFLIGHT_EXTERNAL" = true ]; then
+            case "$TESTFLIGHT_EXTERNAL_GROUP" in
+              *$'\n'* | *$'\r'*)
+                # GITHUB_OUTPUT は 1 行 1 つなので、改行の入った値はほかの出力を書き換えうる。
+                echo "::error::Variable TESTFLIGHT_EXTERNAL_GROUP に改行が入っています。グループの名前だけにしてください。"
+                exit 1 ;;
+            esac
+            if [ -n "$TESTFLIGHT_EXTERNAL_GROUP" ]; then
+              echo "external_group=$TESTFLIGHT_EXTERNAL_GROUP" >> "$GITHUB_OUTPUT"
+            else
+              echo "::notice::Variable TESTFLIGHT_EXTERNAL_GROUP が空なので、外部テストのグループには足しません。App Store Connect の TestFlight で手で足してください。"
+            fi
+          elif [ "$MODE" = testflight ] && [ -n "$TESTFLIGHT_EXTERNAL_GROUP" ]; then
+            # 社内テスト専用のビルドは外部テストのグループに足せない。黙って何もしないと、届かない理由が分からない。
+            echo "::warning::Variable TESTFLIGHT_EXTERNAL_GROUP（${TESTFLIGHT_EXTERNAL_GROUP}）は、TESTFLIGHT_EXTERNAL が true のときだけ効きます。いまは社内テスト専用で送るので、外部テストのグループには足しません。"
           fi
           # App Store へ出せるビルド（審査に出せる形）を送るのは main からだけ。Environment（release）の配備ブランチに
           # develop を足したのは TestFlight のためで、develop のビルドを審査に出せる形で送らせないため。
@@ -426,7 +456,8 @@ jobs:
       # aps-environment）がすべて載っているかと、release.mk の RELEASE_ENTITLEMENT_VALUES の値（aps-environment が
       # production に替わっているか、コンテナが iCloud.<Bundle ID> かなど）。
       #
-      # 照合は、いまは警告だけにする（RELEASE_ENTITLEMENTS_CHECK=warn）。この経路はまだ一度も通していない。
+      # 照合は、いまは警告だけにする（RELEASE_ENTITLEMENTS_CHECK=warn）。この経路を通す前に入れた歯止め
+      # （develop の実行ではビルド 103・201 で照合が通った）。
       # 経路のどこかが食い違っていたときに止めると、develop へマージするたびに TestFlight が止まる。抜けは run の
       # Annotations に警告として残る。所有者が mode=export を走らせ、照合が通る（下の「書き出すだけ」は止める扱い）
       # ことを確かめたら、warn を外して止まるようにする（docs/release-flow.md の「署名ありのアーカイブ」）。
@@ -449,6 +480,8 @@ jobs:
           ASC_API_ISSUER_ID: ${{ secrets.ASC_API_ISSUER_ID }}
           BUILD: ${{ steps.archive.outputs.build }}
           VERSION: ${{ steps.plan.outputs.version }}
+          # beta-distribute ジョブの if と同じ値（上の「出す版かどうかを判定」の出力）を見る。
+          EXTERNAL_GROUP: ${{ steps.plan.outputs.external_group }}
         run: |
           make upload INTERNAL_BUILD="$INTERNAL_BUILD"
           echo "uploaded=true" >> "$GITHUB_OUTPUT"
@@ -457,9 +490,12 @@ jobs:
             if [ "$INTERNAL_BUILD" = YES ]; then
               KIND="社内テスト専用"
               NOTE="審査には出していません（社内テスト専用のビルドは審査にも外部テストにも出せません）"
+            elif [ -n "$EXTERNAL_GROUP" ]; then
+              KIND="外部テストにも回せる形"
+              NOTE="App Store の審査には出していません。続く beta-distribute ジョブが、処理を待って外部テストのグループ「${EXTERNAL_GROUP}」に足し、ベータ版 App Review に出します。App Store の版には手で紐づけないでください"
             else
               KIND="外部テストにも回せる形"
-              NOTE="審査には出していません。外部テストのグループに足すと、テスターに届きます（その版の最初のビルドは、ベータ版の審査を待ちます）。App Store の版には手で紐づけないでください"
+              NOTE="App Store の審査には出していません。外部テストのグループに手で足すと、テスターに届きます（ベータ版 App Review を通ってから）。App Store の版には手で紐づけないでください"
             fi
             echo "::notice::v${VERSION}（ビルド ${BUILD}）を TestFlight へ${KIND}で送りました。App Store Connect の処理（10 分〜1 時間）が終わると、iPhone の TestFlight アプリから入れられます（docs/release-flow.md の「TestFlight で実機に入れる」）。"
             {
@@ -513,7 +549,8 @@ jobs:
     # ブランチに develop を足したので、Environment の設定だけでは main に絞れないため。この条件は走らせる
     # ブランチ側のこのファイルにあるので、develop で外されないことは develop の Ruleset に頼っている。
     # develop へのマージ（testflight）は下の条件のどれにも当たらず、このジョブは走らない（社内テスト専用のビルドは、
-    # そもそも審査に出せない。TESTFLIGHT_EXTERNAL=true で印を付けずに送ったビルドも、ここを通らないので審査には出ない）。
+    # そもそも審査に出せない。TESTFLIGHT_EXTERNAL=true で印を付けずに送ったビルドも、ここを通らないので App Store の審査には
+    # 出ない。外部テストのベータ版 App Review に出すのは、下の beta-distribute ジョブ）。
     # ここ（job の if）は Environment を解決する前に評価されるので、vars はリポジトリの
     # Variables しか読めない。ASC_AUTO_SUBMIT を Environment 側に置くと効かない。
     if: >-
@@ -580,3 +617,100 @@ jobs:
             --notes-file "$RUNNER_TEMP/notes.txt" \
             --release-type "$RELEASE_TYPE"
           echo "審査に出しました。通れば配信が始まり、tag-release がタグを打ちます。"
+
+  # develop のビルドを、TestFlight の外部テストのグループに足してベータ版 App Review に出す（要件 S-7・T-22）。
+  # 外部テストのグループには自動配信が無い（内部テストのグループだけにある）ので、足さないとテスターに届かない。
+  #
+  # upload ジョブの中で待たずに、別のジョブにしているのは submit ジョブと同じ理由。処理待ち（10 分〜1 時間）を
+  # macOS ランナーで待つと、その枠を長く塞ぎ、upload ジョブの上限（60 分）にも掛かる。また、ここで落ちたときに
+  # 「Re-run failed jobs」で、アーカイブとアップロードをやり直さずに、このジョブだけをやり直せる。
+  # 流れは submit ジョブに揃えている（処理を待つ → CHANGELOG から文を取り出す → asc.py で出す）。
+  # このジョブが処理を待つあいだも実行は終わっていないので、次の release.yml の実行は待たされる（上の concurrency）。
+  beta-distribute:
+    needs: upload
+    # 走るのは、testflight で外部テストにも回せる形で送り（TESTFLIGHT_EXTERNAL=true）、送るグループの名前
+    # （Variable TESTFLIGHT_EXTERNAL_GROUP）が入っているときだけ。どちらも upload の external_group にまとめてある。
+    # ここ（job の if）は Environment を解決する前に評価され、vars はリポジトリの Variables しか読めないので、
+    # vars を直に見ずに upload の出力を見る（Environment 側に置いた値でも、Summary とこのジョブが食い違わない）。
+    if: >-
+      needs.upload.outputs.uploaded == 'true' &&
+      needs.upload.outputs.external_group != ''
+    runs-on: ubuntu-24.04
+    # upload と同じ API キーを使う。
+    environment: release
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+
+      # 版とハッシュで固定した依存だけを入れる。理由は submit ジョブの「依存を入れる」を参照。
+      - name: 依存を入れる
+        run: |
+          python3 -m pip install --quiet --require-hashes --only-binary=:all: -r scripts/requirements.txt
+
+      # submit ジョブと同じ。ビルド番号は upload が作ったアーカイブの値を使う。
+      - name: ビルドの処理が終わるのを待つ
+        env:
+          ASC_API_KEY_ID: ${{ secrets.ASC_API_KEY_ID }}
+          ASC_API_ISSUER_ID: ${{ secrets.ASC_API_ISSUER_ID }}
+          ASC_API_KEY_P8: ${{ secrets.ASC_API_KEY_P8 }}
+          VERSION: ${{ needs.upload.outputs.version }}
+          BUILD: ${{ needs.upload.outputs.build }}
+        run: |
+          python3 scripts/asc.py wait-build --version "$VERSION" --build "$BUILD" > /dev/null
+
+      # 外部テストのテスターの TestFlight アプリに出る「テスト内容」。CHANGELOG.md の先頭の節（この版の節。
+      # make check-version が先頭の見出しと MARKETING_VERSION の一致を確かめている）を使う。
+      # TestFlight も Markdown を表示しないので --plain。
+      - name: テスト内容を CHANGELOG から取り出す
+        env:
+          VERSION: ${{ needs.upload.outputs.version }}
+        run: |
+          ./scripts/changelog-section.sh --plain "$VERSION" > "$RUNNER_TEMP/what-to-test.txt"
+          if [ ! -s "$RUNNER_TEMP/what-to-test.txt" ]; then
+            echo "::warning::CHANGELOG.md に [$VERSION] の節がありません。テスト内容が空だと、ベータ版 App Review に出せません。"
+          fi
+          cat "$RUNNER_TEMP/what-to-test.txt"
+
+      # 足し済み・出し済み・承認済みなら、その段は何もしない（再実行してよい）。
+      # 同じ版の前のビルドがまだベータ版 App Review を待っているときは、グループに足すだけにして、緑で終える
+      # （result=deferred）。そのあいだに出すと Apple が断るかもしれず、断られると赤く止まって手でやり直すことになるため。
+      - name: 外部テストのグループに足して、ベータ版 App Review に出す
+        env:
+          ASC_API_KEY_ID: ${{ secrets.ASC_API_KEY_ID }}
+          ASC_API_ISSUER_ID: ${{ secrets.ASC_API_ISSUER_ID }}
+          ASC_API_KEY_P8: ${{ secrets.ASC_API_KEY_P8 }}
+          VERSION: ${{ needs.upload.outputs.version }}
+          BUILD: ${{ needs.upload.outputs.build }}
+          GROUP: ${{ needs.upload.outputs.external_group }}
+        run: |
+          # asc.py は結果を key=value の行で stdout に出す（進み具合は stderr）。
+          OUT=$(python3 scripts/asc.py beta-distribute \
+            --version "$VERSION" \
+            --build "$BUILD" \
+            --group "$GROUP" \
+            --notes-file "$RUNNER_TEMP/what-to-test.txt")
+          RESULT=$(printf '%s\n' "$OUT" | sed -n 's/^result=//p')
+          WAITING=$(printf '%s\n' "$OUT" | sed -n 's/^waiting=//p')
+          case "$RESULT" in
+            submitted)
+              STATUS="ベータ版 App Review に出しました。通ると、グループのテスターの TestFlight アプリに届きます（同じ版の 2 つめ以降のビルドは、多くの場合すぐ通ります）" ;;
+            already)
+              STATUS="もうベータ版 App Review に出し済みか、通っています（出し直していません）" ;;
+            deferred)
+              STATUS="同じ版のビルド ${WAITING} がまだベータ版 App Review を待っているので、このビルドはグループに足すだけにしました（審査には出していません）。前の審査が通ったあと、次の develop へのマージのビルドは自動で出ます。このビルドを出すなら、この run の beta-distribute ジョブを Re-run するか、App Store Connect の TestFlight でこのビルドを審査に出してください"
+              echo "::notice::${STATUS}" ;;
+            *)
+              echo "::error::asc.py beta-distribute の結果を読めません（${RESULT:-空}）。"
+              exit 1 ;;
+          esac
+          {
+            echo "### TestFlight の外部テスト"
+            echo ""
+            echo "- 版 ${VERSION}、ビルド ${BUILD} を、外部テストのグループ「${GROUP}」に足しました"
+            echo "- ${STATUS}"
+          } >> "$GITHUB_STEP_SUMMARY"

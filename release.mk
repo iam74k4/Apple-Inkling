@@ -80,8 +80,8 @@ RELEASE_ENTITLEMENTS ?= \
 # 照合で抜けが見つかったときの扱い。error（既定）は止め、warn は警告を出して続ける。
 #
 # release.yml の送る前の照合は、いまは warn を渡している。署名ありのアーカイブ（証明書を取り込んで
-# ARCHIVE_SIGNING=YES）の経路を、このリポジトリではまだ一度も通していない。error にすると、経路のどこかが
-# 食い違っていたときに、develop へマージするたびに TestFlight が止まる。所有者が mode=export を走らせ、
+# ARCHIVE_SIGNING=YES）の経路を通す前に入れた歯止め（develop の実行ではビルド 103・201 で照合が通った）。error にすると、
+# 経路のどこかが食い違っていたときに、develop へマージするたびに TestFlight が止まる。所有者が mode=export を走らせ、
 # 照合が通ることを確かめたら、warn を外して error に戻す（docs/release-flow.md の「署名ありのアーカイブ」）。
 RELEASE_ENTITLEMENTS_CHECK ?= error
 
@@ -111,7 +111,9 @@ RELEASE_ENTITLEMENT_VALUES ?= \
 # YES を渡すのは release.yml の develop へのマージ（と mode=testflight）だけ。main へのマージや
 # mode=submit / upload / export は NO（既定）のままにする。develop のビルドが、取り違えて審査に出ないようにするため。
 # リポジトリの Variable TESTFLIGHT_EXTERNAL が true のときは、develop のビルドも NO で送る（TestFlight の外部テストに
-# 回すため。要件 S-7）。そのときも、自動で審査に出すのは main の実行が送ったビルドだけ。
+# 回すため。要件 S-7）。そのときも、自動で App Store の審査に出すのは main の実行が送ったビルドだけ。
+# 外部テストのグループ（Variable TESTFLIGHT_EXTERNAL_GROUP）に足してベータ版 App Review に出すのは、
+# release.yml の beta-distribute ジョブ（scripts/asc.py beta-distribute）。
 # Apple-SaifuLog では診断画面を入れるかも兼ねるが、Inkling には診断画面が無いので、送り方だけを決める。
 INTERNAL_BUILD ?= NO
 
@@ -393,7 +395,7 @@ export-ipa: release-auth
 
 # Config/ExportOptions.plist（destination=upload）で書き出し、そのまま App Store Connect へ送る。
 # 送った時点で戻る。App Store Connect 側の処理（10 分〜1 時間）は待たない
-# （CI では release.yml の submit ジョブが scripts/asc.py wait-build で待つ）。
+# （CI では release.yml の submit ジョブと beta-distribute ジョブが scripts/asc.py wait-build で待つ）。
 #
 # INTERNAL_BUILD=YES（develop へのマージ）は、testFlightInternalTestingOnly を true にした写しで送る。
 # develop のビルドが、審査や外部テストへ回らないようにするため（Apple が社内テスト専用のビルドを受け付けない）。
