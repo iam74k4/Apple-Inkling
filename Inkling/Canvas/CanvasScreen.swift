@@ -156,6 +156,8 @@ struct CanvasScreen: View {
                     history.groupID = app.selectedGroupID
                     history.reload()
                     model.useRecipientSizes(app.recipientWidgetSizes)
+                    // 押した通知の一枚が、取りに行って綴りに入ったかもしれない。
+                    openPendingNotification()
                 }
             }
             .onChange(of: app.selectedGroupID) { _, newValue in
@@ -174,6 +176,11 @@ struct CanvasScreen: View {
             .onOpenURL { url in
                 if let doodle = Self.doodle(for: url) { replaying = doodle }
             }
+            // 通知を押したときも、その一枚を描いた順に見せる（要件 F-20）。通知から起きた直後の分は、画面ができたときに受け取る。
+            .onReceive(NotificationCenter.default.publisher(for: NotificationRouter.didRequestOpen)) { _ in
+                openPendingNotification()
+            }
+            .onAppear { openPendingNotification() }
             // 相手の一枚を開いたら、新しく届いた印を外す。
             .onChange(of: replaying?.id) { _, _ in
                 if let replaying { history.markSeen(replaying) }
@@ -193,6 +200,12 @@ struct CanvasScreen: View {
                     WidgetCenter.shared.reloadAllTimelines()
                     // 開いている間に届いた一枚は、待たずに取りに行く（要件 R-1）。
                     Task { await CloudSync.shared.refresh() }
+                    // 通知の許可を iOS の設定で変えたかもしれない。ウィジェットを置いた・外したかもしれない（トークンが変わる）。
+                    // どちらも中継の受け取る側の登録に渡す（要件 F-4・T-31）。
+                    Task {
+                        await NotificationPermission.refreshAlerts()
+                        await RelayClient.shared.syncInbox()
+                    }
                 case .background:
                     model.saveDraftNow()
                 default:
@@ -414,6 +427,15 @@ struct CanvasScreen: View {
     /// いま開いていない宛先に、まだ開いていない絵があるか。
     private var newElsewhere: Bool {
         !history.groupsWithNew.subtracting([app.selectedGroupID]).isEmpty
+    }
+
+    /// 押した通知の一枚を開く。綴りにまだ入っていなければ、取りに行ったあとで（cloudDidChange）もう一度探す。
+    private func openPendingNotification() {
+        guard let url = NotificationRouter.pending else { return }
+        if let doodle = Self.doodle(for: url) {
+            _ = NotificationRouter.take()
+            replaying = doodle
+        }
     }
 
     /// ウィジェットから開いた URL の一枚。inkling://doodle/<ID> はその一枚、inkling://latest はいまの一枚（前の版のウィジェット）。

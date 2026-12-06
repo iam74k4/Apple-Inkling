@@ -1,0 +1,78 @@
+// 中継（Cloudflare Workers。要件 T-14）。開発用と本番用を env で分ける（要件 T-24）。
+// いつも --env dev か --env production を付けて使う（npm run deploy:dev / deploy:production）。
+// 秘密の値（APNS_KEY_ID・APNS_PRIVATE_KEY）は wrangler secret put で env ごとに入れる。ここには書かない。
+// 手順は docs/relay.md。
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // いちばん上の name は、どちらの env とも違う名前にしておく。--env を付け忘れて wrangler deploy しても、
+  // 本番（inkling-relay）を、vars も Durable Objects も無い設定で上書きしないように（レビューの 9）。
+  "name": "inkling-relay-no-env",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": true,
+  // ログに出すのは src/log.ts で伏せた行だけ（要件 T-17）。トークンは本文にしか載らず、本文はログに残らない。
+  "observability": { "enabled": true },
+  "env": {
+    // 開発用：Xcode から入れたアプリ（開発用の APNs と App Attest の開発環境）と、シミュレータ。
+    "dev": {
+      "name": "inkling-relay-dev",
+      "vars": {
+        "APP_ID": "NL9ZXK2SGR.com.iam74k4.Inkling",
+        "ATTEST_ENVIRONMENT": "development",
+        "ALLOW_DEV_KEYS": "true",
+        "APNS_HOST": "api.sandbox.push.apple.com",
+        "APNS_TOPIC": "com.iam74k4.Inkling",
+        "APNS_TEAM_ID": "NL9ZXK2SGR"
+      },
+      "ratelimits": [
+        // IP ごとの上限（router.ts。レビューの 1・5）。namespace_id はアカウントの中で重ならない整数にする。
+        // 確かめの要らない窓口（/attest/challenge・/attest）：1分に 20 回まで
+        { "name": "OPEN_LIMITER", "namespace_id": "7101", "simple": { "limit": 20, "period": 60 } },
+        // 確かめに落ちた頼み：1分に 30 回まで
+        { "name": "FAILED_LIMITER", "namespace_id": "7102", "simple": { "limit": 30, "period": 60 } }
+      ],
+      "durable_objects": {
+        "bindings": [
+          { "name": "DEVICES", "class_name": "DeviceObject" },
+          { "name": "INBOXES", "class_name": "InboxObject" },
+          { "name": "TOKENS", "class_name": "TokenObject" }
+        ]
+      },
+      "migrations": [
+        { "tag": "v1", "new_sqlite_classes": ["DeviceObject", "InboxObject"] },
+        // APNs の JWT を全部の箱で使い回すための箱（レビューの 4）。
+        { "tag": "v2", "new_sqlite_classes": ["TokenObject"] }
+      ]
+    },
+    // 本番：TestFlight と App Store のアプリ。シミュレータの抜け道は開けない（ALLOW_DEV_KEYS を置かない）。
+    "production": {
+      "name": "inkling-relay",
+      "vars": {
+        "APP_ID": "NL9ZXK2SGR.com.iam74k4.Inkling",
+        "ATTEST_ENVIRONMENT": "production",
+        "APNS_HOST": "api.push.apple.com",
+        "APNS_TOPIC": "com.iam74k4.Inkling",
+        "APNS_TEAM_ID": "NL9ZXK2SGR"
+      },
+      "ratelimits": [
+        // IP ごとの上限（router.ts。レビューの 1・5）。namespace_id はアカウントの中で重ならない整数にする。
+        // 確かめの要らない窓口（/attest/challenge・/attest）：1分に 20 回まで
+        { "name": "OPEN_LIMITER", "namespace_id": "7201", "simple": { "limit": 20, "period": 60 } },
+        // 確かめに落ちた頼み：1分に 30 回まで
+        { "name": "FAILED_LIMITER", "namespace_id": "7202", "simple": { "limit": 30, "period": 60 } }
+      ],
+      "durable_objects": {
+        "bindings": [
+          { "name": "DEVICES", "class_name": "DeviceObject" },
+          { "name": "INBOXES", "class_name": "InboxObject" },
+          { "name": "TOKENS", "class_name": "TokenObject" }
+        ]
+      },
+      "migrations": [
+        { "tag": "v1", "new_sqlite_classes": ["DeviceObject", "InboxObject"] },
+        // APNs の JWT を全部の箱で使い回すための箱（レビューの 4）。
+        { "tag": "v2", "new_sqlite_classes": ["TokenObject"] }
+      ]
+    }
+  }
+}
