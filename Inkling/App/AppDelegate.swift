@@ -13,8 +13,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         application.registerForRemoteNotifications()
         Task {
             await CloudSync.shared.start()
-            // 中継の鍵を用意し、その ID を Device の記録に載せて相手に渡す（要件 T-3・T-15）。
-            await CloudSync.shared.setRelayKey(await RelayClient.shared.prepare())
+            // 鍵を登録し直したら（起動のときに中継へ届かなかった・鍵を作り直した、など）、すぐ Device の記録に載せる（要件 T-3）。
+            await RelayClient.shared.observeKey { keyID in await CloudSync.shared.setRelayKey(keyID) }
+            await RelayKey.refresh()
             await NotificationPermission.refreshAlerts()
         }
         return true
@@ -27,7 +28,14 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     /// 中継がアプリを起こすプッシュ（取り消し・解除、通知を切っている人への投函。要件 T-7・F-4）。
     /// iCloud から取り直して、綴りとウィジェットの写しを直す。iCloud の知らせは CKSyncEngine が受け取るので、ここでは触らない。
     func application(_ application: UIApplication, didReceiveRemoteNotification userInfo: [AnyHashable: Any]) async -> UIBackgroundFetchResult {
-        guard RelayNote(userInfo: userInfo) != nil else { return .noData }
+        guard let note = RelayNote(userInfo: userInfo) else { return .noData }
+        // 取り消した一枚・解除したふたりの通知は、通知センターからも消す（要件 F-8）。
+        // iCloud から消えたと分かったとき（CloudSync）にも消すが、知らせが先に届けば、ここですぐ消せる。
+        switch note.kind {
+        case .delete: await DeliveredNotes.remove(doodleIDs: Set([note.doodleID].compactMap { $0 }))
+        case .unpair: await DeliveredNotes.remove(groupIDs: [note.groupID])
+        case .post, .stamp: break
+        }
         await CloudSync.shared.start()
         await CloudSync.shared.refresh()
         return .newData
@@ -82,20 +90,44 @@ enum ShareInbox {
 }
 
 /// 押した通知の一枚を、描く画面に渡す。通知から起きた直後は画面がまだ無いことがあるので、置いておく。
+/// 置いておくのは少しの間だけ。一枚が見つからないまま残ると、後から同期でその一枚が入ったときに、
+/// 別のことをしている途中でも再生が開いてしまうため。
 @MainActor
 enum NotificationRouter {
     static let didRequestOpen = Notification.Name("InklingOpenDoodle")
-    private(set) static var pending: URL?
+    /// 押してから、開く予定を持っておく長さ。押したあとに iCloud から取ってから open を呼ぶので、長くは要らない。
+    static let lifetime: TimeInterval = 30
+    private static var request: (url: URL, at: Date)?
 
-    static func open(_ url: URL) {
-        pending = url
+    /// 開く予定の一枚。押してから lifetime を過ぎていれば捨てる。
+    static var pending: URL? { current(now: .now) }
+
+    static func current(now: Date) -> URL? {
+        guard let request else { return nil }
+        guard now.timeIntervalSince(request.at) < lifetime else {
+            self.request = nil
+            return nil
+        }
+        return request.url
+    }
+
+    static func open(_ url: URL, at date: Date = .now) {
+        request = (url, date)
         NotificationCenter.default.post(name: didRequestOpen, object: nil)
     }
 
     /// 画面が受け取ったら消す。
     static func take() -> URL? {
-        defer { pending = nil }
+        defer { request = nil }
         return pending
+    }
+}
+
+/// この端末の中継の宛先（App Attest の鍵の ID）を用意して、Device の記録に載せる（要件 T-3・T-15）。
+/// 起動のときと、アプリが前に出たときに呼ぶ。起動のときに中継へ届かなかった分を、ここで取り戻す。
+enum RelayKey {
+    static func refresh() async {
+        await CloudSync.shared.setRelayKey(await RelayClient.shared.prepare())
     }
 }
 

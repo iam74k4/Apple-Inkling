@@ -203,6 +203,8 @@ struct CanvasScreen: View {
                     // 通知の許可を iOS の設定で変えたかもしれない。ウィジェットを置いた・外したかもしれない（トークンが変わる）。
                     // どちらも中継の受け取る側の登録に渡す（要件 F-4・T-31）。
                     Task {
+                        // 起動のときに中継へ届かず、鍵の ID を相手に渡せていなければ、ここでやり直す（要件 T-3）。
+                        await RelayKey.refresh()
                         await NotificationPermission.refreshAlerts()
                         await RelayClient.shared.syncInbox()
                     }
