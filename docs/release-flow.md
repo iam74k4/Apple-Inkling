@@ -269,7 +269,9 @@ Inkling はリポジトリの Variable `TESTFLIGHT_EXTERNAL` を `true` にし�
    グループの名前（`ふたり`）を入れておく。develop へのマージのたびに、release.yml の **beta-distribute** ジョブが次を行う
    （`scripts/asc.py beta-distribute`）
    - ビルドの処理が終わるのを待つ（submit ジョブと同じ `wait-build`。10 分〜1 時間）
-   - **テスト内容**（ja）に、`CHANGELOG.md` の先頭の節（その版の節。Markdown の記号を外したもの）を入れる
+   - **テスト内容**（ja）に、`CHANGELOG.md` の先頭の節（その版の節。Markdown の記号を外したもの）を入れる。
+     ♡ のような記号の字は App Store Connect が受け付けない（409 `INVALID_TEXT`）ので、言葉で書く（「ハート」）。
+     `make check-version`（CI の build）が、マージの前に確かめる
    - ビルドをグループに足し、**ベータ版 App Review に出す**。同じ版の 2 つめ以降のビルドは、多くの場合すぐ通る
    - 足し済み・出し済み・承認済みなら、その段は何もしない。落ちたら、run の **Re-run failed jobs** でこのジョブだけをやり直せる
      （アーカイブとアップロードはやり直さない）
@@ -343,7 +345,7 @@ Actions → release → Run workflow（main・`mode=submit`）で審査に出し
 | ターゲット | 何をするか |
 |---|---|
 | `make version` | `MARKETING_VERSION` を表示する（`scripts/check-version.sh --print`） |
-| `make check-version` | `MARKETING_VERSION` と `CHANGELOG.md` の先頭の見出しが一致するか確かめる |
+| `make check-version` | `MARKETING_VERSION` と `CHANGELOG.md` の先頭の見出しが一致するか、その版の節に App Store Connect が受け付けない記号の字（♡ など U+2600〜U+27BF）が無いかを確かめる |
 | `make archive` | Release の `.xcarchive` を `build/` に作る。版・ビルド番号・アイコン・ウィジェットの拡張・`remote-notification`・`CKSharingSupported` が入っているかを、できあがったアプリで確かめる |
 | `make export-ipa` | 送らずに `.ipa` を書き出し、アプリとウィジェットの署名とエンタイトルメント（キーと値）を照合する |
 | `make upload` | App Store Connect へ送る。`INTERNAL_BUILD=YES` なら TestFlight の社内テスト専用 |
@@ -432,7 +434,7 @@ tag-release.yml は、この式を逆にたどって、配信されたビルド�
 |---|---|
 | `asc.py` | App Store Connect API の小さな道具（`wait-build`・`submit`・`beta-distribute`・`state`・`version-info`）。Apple-SaifuLog のものに、外部テストへ配る `beta-distribute` を足したもの |
 | `requirements.in` / `requirements.txt` | `asc.py` の依存（PyJWT）。`requirements.txt` は版とハッシュで固定した生成物で、Dependabot が上げる |
-| `check-version.sh` | `MARKETING_VERSION` を読む唯一の場所。`CHANGELOG.md` の先頭の見出しとも照らす |
+| `check-version.sh` | `MARKETING_VERSION` を読む唯一の場所。`CHANGELOG.md` の先頭の見出しとも照らし、その版の節に記号の字が無いかも見る（App Store Connect がリリースノートとテスト内容で弾くため） |
 | `changelog-section.sh` | `CHANGELOG.md` から版の節を取り出す（`--plain` で App Store 向けに Markdown の記号を外す） |
 | `pick-simulator.sh` | テストを動かすシミュレータ（いちばん新しい iOS の iPhone）を選ぶ |
 

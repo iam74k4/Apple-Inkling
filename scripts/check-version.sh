@@ -13,6 +13,7 @@
 #
 # 一致を確かめるのは、CHANGELOG の節がそのまま App Store のリリースノートと
 # GitHub Release の本文になるため。ずれたまま提出すると、別の版のノートが載る。
+# 同じ理由で、その節に App Store Connect が受け付けない記号の字が無いことも確かめる。
 #
 # ubuntu のランナー（tag-release.yml）でも動くよう、POSIX sh と sed / grep だけで書く。
 
@@ -113,4 +114,18 @@ if [ "$version" != "$latest" ]; then
   exit 1
 fi
 
-echo "OK: バージョンは一致しています。"
+# 版の節は、Markdown の記号を外して App Store の「このバージョンでの変更点」と TestFlight の
+# 「テスト内容」になる（release.yml）。App Store Connect は ♡（U+2661）を受け付けず（409
+# INVALID_TEXT）、テスト内容を入れられないとベータ版 App Review に出せない。弾く字の一覧は
+# Apple が出していないので、♡ と同じ並びの記号と飾りの字（U+2600〜U+27BF）をまとめて弾き、
+# 言葉で書いてもらう。ここで見るのは、アーカイブを送ったあとの提出で落ちる前に、PR の build で
+# 分かるようにするため。
+# UTF-8 では E2 98 80〜E2 9E BF なので、ロケールに頼らずバイトで比べる（macOS と ubuntu の grep で同じに読む）。
+symbols=$(printf '\342[\230-\236]')
+bad=$("$root/scripts/changelog-section.sh" --plain "$version" "$changelog" | LC_ALL=C grep "$symbols" || true)
+if [ -n "$bad" ]; then
+  err "$(rel "$changelog") の [$version] の節に、App Store Connect が受け付けない記号の字があります。言葉で書いてください（♡ なら「ハート」）: $(printf '%s\n' "$bad" | head -n 1)"
+  exit 1
+fi
+
+echo "OK: バージョンは一致しています。リリースノートに使えない記号の字はありません。"
