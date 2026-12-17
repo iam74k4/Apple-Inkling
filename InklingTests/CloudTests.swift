@@ -418,8 +418,8 @@ struct ReactionStoreTests {
 
 /// 問い合わせ先（要件 F-9）。
 struct SupportLinksTests {
-    @Test func 問い合わせはAstLogのサポートのページ() {
-        #expect(SupportLinks.support.host() == "astlog.dev")
+    @Test func 問い合わせはOpusHallのサポートのページ() {
+        #expect(SupportLinks.support.host() == "opushall.dev")
         #expect(SupportLinks.support.path() == "/apps/item/inkling/support")
     }
 }
