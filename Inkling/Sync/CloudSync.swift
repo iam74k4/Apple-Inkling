@@ -43,7 +43,8 @@ enum CloudSyncError: LocalizedError {
     case notAvailable
     case otherApp
     case unknownLink
-    case alreadyPaired
+    case tooManyPartners
+    case alreadyConnected
     case groupFull
     case ownLink
     case noName
@@ -53,7 +54,8 @@ enum CloudSyncError: LocalizedError {
         case .notAvailable: "iCloud にサインインしてください。"
         case .otherApp: "Inkling のリンクではありません。"
         case .unknownLink: "このリンクは使えません。新しいリンクを作ってもらってください。"
-        case .alreadyPaired: "もう相手とつながっています。新しく始めるには、先に解除してください。"
+        case .tooManyPartners: "相手は \(PairRules.maxPairs) 人までです。招待をやめるか、解除してから試してください。"
+        case .alreadyConnected: "この相手とは、もうつながっています。"
         case .groupFull: "このリンクは、もう使われています。"
         case .ownLink: "自分で作ったリンクです。相手に送ってください。"
         case .noName: "先に名前を入れてください。"
@@ -400,15 +402,14 @@ actor CloudSync: CKSyncEngineDelegate {
         }
     }
 
-    // MARK: ふたりで始める（招待・参加・解除）
+    // MARK: 相手を足す・解除する（招待・参加・解除）
 
-    /// カップルのグループを作り、招待のリンクを返す。
-    /// リンクは一度だけ使えるもの（iOS 18 の one-time URL）。転送されても、最初に参加した1人のほかは入れない（要件 G-7 の考え）。
-    func createCouple() async throws -> CloudGroup {
+    /// 相手を1人足す。2人のグループを作り、招待のリンクを返す（要件 F-1）。相手が何人いても作れる（上限まで）。
+    /// リンクは一度だけ使えるもの（iOS 18 の one-time URL）。転送されても、最初に参加した1人のほかは入れない（要件 T-27）。
+    func createPair() async throws -> CloudGroup {
         guard let container, status == .available, me != nil else { throw CloudSyncError.notAvailable }
         guard !profile.name.isEmpty else { throw CloudSyncError.noName }
-        if groups.values.contains(where: { $0.kind == .couple && $0.isPaired }) { throw CloudSyncError.alreadyPaired }
-        // まだ相手が来ていないグループがあれば、それを使う（リンクを作り直さない。カップルのゾーンが2つにならないように）。
+        // まだ相手が来ていない招待があれば、それを使う（待っている招待は一度に1つ。使われないゾーンが増えないように）。
         // リンクをまだ持っていなければ（別の端末で作った、など）、共有の記録を取り直す。取れなければ、そのゾーンは閉じて作り直す。
         if let waiting = groups.values.first(where: { $0.kind == .couple && $0.isOwner && !$0.isPaired }) {
             if waiting.shareURL != nil { return waiting }
@@ -431,6 +432,7 @@ actor CloudSync: CKSyncEngineDelegate {
             }
             try? await leave(waiting.id)
         }
+        guard PairRules.canAdd(to: groups.values) else { throw CloudSyncError.tooManyPartners }
         var group = CloudGroup(id: UUID(), kind: .couple, ownerName: CKCurrentUserDefaultName, createdAt: .now)
         let database = container.privateCloudDatabase
         do {
@@ -495,18 +497,17 @@ actor CloudSync: CKSyncEngineDelegate {
         let zoneID = metadata.share.recordID.zoneID
         guard let group = groups[zoneID.zoneName] ?? CloudGroup(zoneID: zoneID) else { throw CloudSyncError.unknownLink }
         if metadata.participantRole == .owner { throw CloudSyncError.ownLink }
-        if groups.values.contains(where: { $0.kind == group.kind && $0.isPaired && $0.zoneName != zoneID.zoneName }) {
-            throw CloudSyncError.alreadyPaired
-        }
         if metadata.participantStatus != .accepted {
+            // ほかの相手とつながっていても受け入れる（要件 F-1）。同じ人との2つ目のグループと、上限を超える分は受けない。
+            if PairRules.isConnected(with: zoneID.ownerName, in: groups.values, me: me, except: zoneID.zoneName) {
+                throw CloudSyncError.alreadyConnected
+            }
+            guard PairRules.canAdd(to: groups.values, except: zoneID.zoneName) else { throw CloudSyncError.tooManyPartners }
             let others = metadata.share.participants.filter { $0.role != .owner && $0.acceptanceStatus == .accepted }
             if others.count >= group.kind.maxMembers - 1 { throw CloudSyncError.groupFull }
             _ = try await container.accept(metadata)
         }
-        // 自分が作って相手を待っていたグループは、もう要らないので閉じる。
-        for waiting in groups.values where waiting.kind == group.kind && waiting.isOwner && !waiting.isPaired {
-            try? await leave(waiting.id)
-        }
+        // 自分が作って相手を待っている招待は、閉じない（別の人に送った招待かもしれない）。
         // 待っている間に、取りに行った結果（相手の Device など）が入っていることがあるので、いまの形を読み直してから書く。
         var current = groups[group.zoneName] ?? group
         current.pairedAt = current.pairedAt ?? .now
@@ -520,7 +521,7 @@ actor CloudSync: CKSyncEngineDelegate {
         }
     }
 
-    /// 解除（要件 T-18）。ふたりの端末と iCloud から全部の一枚が消える。
+    /// 解除（要件 T-18）。相手ごと。その相手との一枚が、ふたりの端末と iCloud から全部消える。ほかの相手との一枚は残る。
     /// 作った人はゾーンごと消す。参加した人は、ゾーンの一枚を消してから共有を抜ける（作った人のアプリが、相手が抜けたのを見てゾーンを消す）。
     func leave(_ groupID: UUID) async throws {
         guard let container, let group = group(id: groupID) else { return }
@@ -571,8 +572,7 @@ actor CloudSync: CKSyncEngineDelegate {
                 }
             }
             for deletion in changes.deletions {
-                let isOwner = groups[deletion.zoneID.zoneName]?.isOwner ?? false
-                removeGroup(deletion.zoneID.zoneName, notice: SendFailure.zoneGoneNotice(isOwner: isOwner))
+                removeGroup(deletion.zoneID.zoneName, notice: zoneGoneNotice(for: deletion.zoneID.zoneName))
             }
             saveGroups()
             notify()
@@ -699,7 +699,7 @@ actor CloudSync: CKSyncEngineDelegate {
             // 一度つながった相手が抜けた（要件 T-18）。ふたりとも全部消えるように、ゾーンごと消す。
             groups[group.zoneName] = group
             privateEngine?.state.add(pendingDatabaseChanges: [.deleteZone(group.zoneID)])
-            removeGroup(group.zoneName, notice: "相手が解除しました。")
+            removeGroup(group.zoneName, notice: SendFailure.leftNotice(partner: group.partner(me: me)?.name))
             return true
         }
         if group.isOwner, group.shareURL == nil {
@@ -752,7 +752,7 @@ actor CloudSync: CKSyncEngineDelegate {
                 systemFields[fieldKey(recordID)] = nil
                 if CloudRecords.isDevice(recordID) { retry.append(.saveRecord(recordID)) }
             case .zoneGone:
-                removeGroup(zoneName, notice: SendFailure.zoneGoneNotice(isOwner: groups[zoneName]?.isOwner ?? false))
+                removeGroup(zoneName, notice: zoneGoneNotice(for: zoneName))
             case .retryLater:
                 break // CKSyncEngine があとで送り直す
             case .failed(let message):
@@ -867,6 +867,12 @@ actor CloudSync: CKSyncEngineDelegate {
         group.isOwner ? privateEngine : sharedEngine
     }
 
+    /// ゾーンが消えていたときに出す知らせ。誰が解除したかを、相手の名前で書く（要件 T-18）。
+    private func zoneGoneNotice(for zoneName: String) -> String? {
+        let group = groups[zoneName]
+        return SendFailure.zoneGoneNotice(isOwner: group?.isOwner ?? false, partner: group?.partner(me: me)?.name)
+    }
+
     private func removeGroup(_ zoneName: String, notice newNotice: String?) {
         guard let group = groups.removeValue(forKey: zoneName) else { return }
         history?.removeAll(groupID: group.id)
@@ -882,7 +888,7 @@ actor CloudSync: CKSyncEngineDelegate {
             }
             if !stale.isEmpty { engine.state.remove(pendingRecordZoneChanges: stale) }
         }
-        if group.isPaired, let newNotice, !leaving.contains(zoneName) { notice = newNotice }
+        if group.isPaired, let newNotice, !leaving.contains(zoneName) { notice = SendFailure.appending(newNotice, to: notice) }
         // 解除したふたりの通知を、通知センターに残さない（要件 F-8・T-18）。
         if group.isPaired {
             let groupID = group.id

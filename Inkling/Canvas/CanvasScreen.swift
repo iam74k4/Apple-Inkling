@@ -129,7 +129,7 @@ struct CanvasScreen: View {
                 Text(history.lastError ?? "")
             }
             // 相手が解除した・参加できなかった、などの知らせ（シートを開いていないときだけ。
-            // シートの下からは出せず、設定の中のふたりの画面が同じ知らせを出すため）。
+            // シートの下からは出せず、設定の中の相手の画面が同じ知らせを出すため）。
             .alert(
                 "お知らせ",
                 isPresented: Binding(get: { app.notice != nil && !showingPairing && !showingSettings }, set: { if !$0 { app.clearNotice() } })
@@ -300,7 +300,8 @@ struct CanvasScreen: View {
                     }
                 }
                 Divider()
-                Button(app.couple?.isPaired == true ? "ふたりの設定" : "ふたりで使う…", systemImage: "person.2") {
+                // 同じ所から、相手を足せる（要件 G-5・F-1）。開くのは相手の画面（招待・参加・相手ごとの解除）。
+                Button(app.hasPartner ? "相手を足す…" : "相手を招待…", systemImage: "person.badge.plus") {
                     showingPairing = true
                 }
             } label: {
@@ -322,10 +323,10 @@ struct CanvasScreen: View {
             .accessibilityLabel(newElsewhere ? "宛先：\(group.name)。ほかの宛先に新しい絵があります" : "宛先：\(group.name)")
             .accessibilityHint("押すと、宛先を切り替えられます")
         }
-        // まだふたりで使っていなければ、始める入口を左上に記号で出す（メニューの奥に隠さない）。
-        if app.couple?.isPaired != true {
+        // まだ相手がいなければ、始める入口を左上に記号で出す（メニューの奥に隠さない）。
+        if !app.hasPartner {
             ToolbarItem(placement: .topBarLeading) {
-                Button("ふたりで使う", systemImage: "person.2.badge.plus") {
+                Button("相手を招待", systemImage: "person.2.badge.plus") {
                     showingPairing = true
                 }
             }

@@ -1,7 +1,7 @@
 import SwiftUI
 import WidgetKit
 
-/// 設定。あなたの名前とふたりで使う（要件 G-1）、朝の時刻（要件 F-21）、通知（要件 F-4）、ロック中は隠す（要件 D-6）、
+/// 設定。あなたの名前と相手（要件 F-1・G-1）、朝の時刻（要件 F-21）、通知（要件 F-4）、ロック中は隠す（要件 D-6）、
 /// ウィジェットの遅れの一言（要件 F-14）、自分の絵をまとめて消す・問い合わせ（要件 F-9）。
 struct SettingsScreen: View {
     @Environment(AppModel.self) private var app
@@ -19,7 +19,7 @@ struct SettingsScreen: View {
         NavigationStack {
             Form {
                 Section {
-                    // 名前の欄だと分かるように、人の記号を付ける（ふたりで使う画面とそろえる）。
+                    // 名前の欄だと分かるように、人の記号を付ける（相手の画面とそろえる）。
                     Label {
                         TextField("あなたの名前", text: $app.displayName)
                             .textContentType(.nickname)
@@ -32,21 +32,21 @@ struct SettingsScreen: View {
                         PairingScreen.Content()
                     } label: {
                         LabeledContent {
-                            Text(pairingSummary)
+                            Text(app.partnerSummary)
                         } label: {
-                            Label("ふたりで使う", systemImage: "person.2")
+                            Label("相手", systemImage: "person.2")
                         }
                     }
-                    // 相手が「朝に届ける」と選んだ絵は、この時刻に届く（要件 F-21）。ふたりのときだけ出す。
-                    if app.couple?.isPaired == true {
+                    // 相手が「朝に届ける」と選んだ絵は、この時刻に届く（要件 F-21）。相手がいるときだけ出す。
+                    if app.hasPartner {
                         DatePicker(selection: morning, displayedComponents: .hourAndMinute) {
                             Label("朝の時刻", systemImage: "sunrise")
                         }
                     }
                 }
 
-                // 届いたら知らせる（要件 F-4）。中継につながるビルドで、ふたりのときだけ出す。
-                if app.couple?.isPaired == true, RelayConfig.baseURL != nil {
+                // 届いたら知らせる（要件 F-4）。中継につながるビルドで、相手がいるときだけ出す。
+                if app.hasPartner, RelayConfig.baseURL != nil {
                     Section {
                         Toggle(isOn: $app.notificationsOn) {
                             Label("通知", systemImage: "bell")
@@ -124,7 +124,7 @@ struct SettingsScreen: View {
                 Button("やめる", role: .cancel) {}
             } message: {
                 // ふたりの絵は相手の画面からも消えるので、そのときだけ一言添える。
-                Text(app.couple?.isPaired == true ? "相手の画面からも消えます。元に戻せません。" : "元に戻せません。")
+                Text(app.hasPartner ? "相手の画面からも消えます。元に戻せません。" : "元に戻せません。")
             }
             .navigationTitle("設定")
             .navigationBarTitleDisplayMode(.inline)
@@ -146,11 +146,5 @@ private extension SettingsScreen {
             let parts = Calendar.current.dateComponents([.hour, .minute], from: date)
             app.morningMinutes = (parts.hour ?? 7) * 60 + (parts.minute ?? 0)
         }
-    }
-
-    var pairingSummary: String {
-        guard let couple = app.couple else { return "" }
-        if couple.isPaired { return couple.partner(me: app.me)?.name ?? "" }
-        return "待っています"
     }
 }

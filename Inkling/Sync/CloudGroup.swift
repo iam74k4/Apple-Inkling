@@ -51,14 +51,20 @@ struct CloudGroup: Codable, Identifiable, Hashable, Sendable {
     var zoneName: String { Self.zoneName(kind: kind, id: id) }
     var zoneID: CKRecordZone.ID { CKRecordZone.ID(zoneName: zoneName, ownerName: ownerName) }
 
-    /// 相手（自分でないメンバー）。カップルでは1人。
+    /// 相手（自分でないメンバー）。2人のグループでは1人。
     /// 自分が誰かまだ分からないときは nil（自分の Device を相手と取り違えないように）。
     func partner(me: String?) -> Member? {
         guard let me else { return nil }
         return members.first { $0.id != me }
     }
 
-    /// 描く画面の宛先に出す形（要件 G-5）。カップルは相手の名前で呼ぶ。
+    /// 相手の iCloud のユーザーの記録の名前。招かれたグループでは、ゾーンの持ち主が相手。
+    /// 自分が作ったグループでは、相手の Device の記録が届くまで分からない（nil）。
+    func partnerID(me: String?) -> String? {
+        isOwner ? partner(me: me)?.id : ownerName
+    }
+
+    /// 描く画面の宛先に出す形（要件 G-5）。2人のグループは相手の名前で呼ぶ。
     func doodleGroup(me: String?) -> DoodleGroup {
         DoodleGroup(id: id, name: partner(me: me)?.name ?? "相手", kind: kind)
     }
@@ -106,6 +112,23 @@ struct CloudGroup: Codable, Identifiable, Hashable, Sendable {
         let parts = zoneName.split(separator: ".", maxSplits: 1).map(String.init)
         guard parts.count == 2, let kind = GroupKind(rawValue: parts[0]), kind != .solo, let id = UUID(uuidString: parts[1]) else { return nil }
         return (kind, id)
+    }
+}
+
+/// 相手を足すときの決まり（要件 F-1）。相手は何人でも持てるが、どの相手とも2人ずつ（2人のグループ）。
+enum PairRules {
+    /// 2人のグループの数の上限（仮）。相手を待っている招待も数える。
+    static let maxPairs = 20
+
+    /// 2人のグループをもう1つ持てるか。zoneName のゾーンは数えない（いま受け入れるゾーンを二重に数えないように）。
+    static func canAdd(to groups: some Sequence<CloudGroup>, except zoneName: String? = nil) -> Bool {
+        groups.filter { $0.kind == .couple && $0.zoneName != zoneName }.count < maxPairs
+    }
+
+    /// 招待した人（そのゾーンの持ち主）と、もう別のグループでつながっているか。
+    /// 同じ2人の間にグループが2つでき、同じ名前の宛先が2つ並ぶのを防ぐ。
+    static func isConnected(with inviter: String, in groups: some Sequence<CloudGroup>, me: String?, except zoneName: String) -> Bool {
+        groups.contains { $0.isPaired && $0.zoneName != zoneName && $0.partnerID(me: me) == inviter }
     }
 }
 

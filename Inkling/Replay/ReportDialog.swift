@@ -40,7 +40,8 @@ private struct ReportDialog: ViewModifier {
                 Button("通報して解除する", role: .destructive) { send(doodle, leave: true) }
                 Button("やめる", role: .cancel) {}
             } message: { _ in
-                Text("絵が運営に送られます。解除すると、ふたりの絵はすべて消えます。")
+                // 解除で消えるのは、この相手との絵だけ（要件 T-18）。
+                Text("絵が運営に送られます。解除すると、この相手との絵はすべて消えます。")
             }
             // 閉じたあとの処理は、閉じたときに1回だけ動かす（OK を押しても、ここを通る）。
             .alert(

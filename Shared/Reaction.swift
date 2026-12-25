@@ -1,7 +1,7 @@
 import CloudKit
 import Foundation
 
-/// 返事のスタンプ（要件 F-5）。♡・笑・ありがと の3つ。カップルは ♡ が中心（要件 G-3）。
+/// 返事のスタンプ（要件 F-5）。♡・笑・ありがと の3つ。ふたりは ♡ が中心（要件 G-3）。
 /// 知らない値（新しい版で足したスタンプ）は読まずに飛ばす（要件 T-34）。
 enum ReactionKind: String, Codable, CaseIterable, Identifiable, Sendable {
     case heart

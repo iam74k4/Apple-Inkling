@@ -72,8 +72,30 @@ final class AppModel {
         return items
     }
 
-    /// カップルのグループ（最初の版は1つだけ。要件 P-3）。
-    var couple: CloudGroup? { groups.first { $0.kind == .couple } }
+    /// つながっている相手（相手ごとに、2人のグループが1つ。要件 F-1）。作った順。
+    var partners: [CloudGroup] { groups.filter(\.isPaired) }
+
+    /// 相手が1人でもいるか。
+    var hasPartner: Bool { groups.contains(where: \.isPaired) }
+
+    /// 自分が作って、まだ相手が来ていない招待。待っている招待は一度に1つ。
+    var waitingInvite: CloudGroup? { groups.first { $0.isOwner && !$0.isPaired } }
+
+    /// 相手をもう1人足せるか（上限。要件 F-1）。
+    var canAddPartner: Bool { PairRules.canAdd(to: groups) }
+
+    /// 設定に出す、相手のまとめ。1人なら名前、2人からは人数、招待だけなら「待っています」。
+    var partnerSummary: String {
+        Self.partnerSummary(names: partners.map { $0.partner(me: me)?.name ?? "相手" }, waiting: waitingInvite != nil)
+    }
+
+    nonisolated static func partnerSummary(names: [String], waiting: Bool) -> String {
+        switch names.count {
+        case 0: waiting ? "待っています" : ""
+        case 1: names[0]
+        default: "\(names.count)人"
+        }
+    }
 
     /// いまの宛先。グループが消えていたら、ひとり使いに戻す。
     var currentGroup: DoodleGroup {
@@ -93,7 +115,7 @@ final class AppModel {
     }
 
     /// 宛先の人がいま置いているウィジェットの寸法（紙の形と見え方の見本を合わせる。要件 D-2）。
-    /// ひとり使いは自分のウィジェット。ふたりは相手の Device から。
+    /// ひとり使いは自分のウィジェット。ふたりは、いまの宛先の相手の Device から（宛先を切り替えたら、その相手のもの）。
     var recipientWidgetSizes: [WidgetPlacement: WidgetSizeRecord] {
         currentCloudGroup?.partnerWidgetSizes(me: me) ?? ownWidgetSizes
     }
@@ -129,7 +151,8 @@ final class AppModel {
             Task { await NotificationPermission.requestIfNeeded() }
         }
         if cloudGroup(id: selectedGroupID)?.isPaired != true {
-            // 相手が初めて参加したら、宛先をふたりに切り替える。
+            // 宛先が「自分」のときに相手が参加したら、宛先をその相手に切り替える。
+            // ほかの相手に描いている途中なら、宛先は変えない（相手は宛先のメニューに増える）。
             if let newlyPaired = groups.first(where: { $0.isPaired && !wasPaired.contains($0.id) }) {
                 selectedGroupID = newlyPaired.id
             } else if selectedGroupID != DoodleGroup.solo.id {
@@ -271,7 +294,7 @@ final class AppModel {
     var pendingGuides: [GuideStep] {
         FirstRunGuide.pending(
             widgetPlaced: placedWidgets.map { !$0.isEmpty },
-            paired: couple?.isPaired == true,
+            paired: hasPartner,
             seen: seenGuides
         )
     }

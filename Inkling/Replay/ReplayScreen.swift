@@ -120,7 +120,7 @@ private extension ReplayScreen {
 }
 
 /// 相手の一枚への返事（要件 F-5）。♡・笑・ありがと の3つ。押すと付き、もう一度押すと外れる。
-/// 付けたスタンプは朱の地にする。カップルは ♡ が中心なので、♡ を先頭に置く（要件 G-3）。
+/// 付けたスタンプは朱の地にする。ふたりは ♡ が中心なので、♡ を先頭に置く（要件 G-3）。
 struct ReactionButtons: View {
     let selected: Set<ReactionKind>
     var onToggle: (ReactionKind) -> Void

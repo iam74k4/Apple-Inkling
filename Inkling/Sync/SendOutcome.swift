@@ -40,8 +40,22 @@ enum SendFailure: Equatable, Sendable {
     /// ゾーンが消えていたときに出す知らせ。
     /// 招かれた側でゾーンが消えたのは、作った相手が解除したとき。作った側のゾーンが消えたのは、
     /// 自分（別の端末を含む）が消したときなので、「相手が解除しました」とは出さない。
-    static func zoneGoneNotice(isOwner: Bool) -> String? {
-        isOwner ? nil : "相手が解除しました。"
+    static func zoneGoneNotice(isOwner: Bool, partner: String? = nil) -> String? {
+        isOwner ? nil : leftNotice(partner: partner)
+    }
+
+    /// 相手が解除したときの知らせ。相手は何人もいるので、誰が解除したかを名前で書く（要件 F-1・T-18）。
+    /// 名前がまだ分からなければ「相手」。
+    static func leftNotice(partner: String?) -> String {
+        let name = partner?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return "\(name.isEmpty ? "相手" : name)が解除しました。"
+    }
+
+    /// まだ読まれていない知らせに、新しい知らせを足す（続けて2人が解除したときに、後の知らせで前の知らせを消さない）。
+    static func appending(_ notice: String, to current: String?) -> String {
+        guard let current, !current.isEmpty else { return notice }
+        if current.split(separator: "\n").contains(Substring(notice)) { return current }
+        return current + "\n" + notice
     }
 }
 

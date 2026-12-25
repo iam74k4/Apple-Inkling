@@ -1,6 +1,7 @@
 import Foundation
 
-/// グループの種類（要件 G-2・G-3）。最初の版はカップルとひとり使いだけ（要件 P-3）。
+/// グループの種類（要件 G-2・G-3）。最初の版は、2人のグループ（いくつでも）とひとり使いだけ（要件 F-1・P-3）。
+/// 2人のグループは、恋人に限らず親友とも家族とも使うので「ふたり」と呼ぶ。保存してある値は `couple` のまま。
 enum GroupKind: String, Codable, CaseIterable, Sendable {
     case solo
     case couple
@@ -10,7 +11,7 @@ enum GroupKind: String, Codable, CaseIterable, Sendable {
     var label: String {
         switch self {
         case .solo: "ひとり使い"
-        case .couple: "カップル"
+        case .couple: "ふたり"
         case .friends: "友達"
         case .family: "家族"
         }
@@ -25,7 +26,7 @@ enum GroupKind: String, Codable, CaseIterable, Sendable {
         }
     }
 
-    /// 知らない値（新しい版で足した種類など）は、カップルとして読む。
+    /// 知らない値（新しい版で足した種類など）は、2人のグループとして読む。
     init(from decoder: Decoder) throws {
         let raw = try decoder.singleValueContainer().decode(String.self)
         self = GroupKind(rawValue: raw) ?? .couple

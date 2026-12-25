@@ -94,7 +94,7 @@ struct GroupTests {
         #expect(GroupKind.family.maxMembers == 8)
     }
 
-    @Test func 知らない種類はカップルとして読む() throws {
+    @Test func 知らない種類は2人のグループとして読む() throws {
         let decoded = try JSONDecoder().decode(DoodleGroup.self, from: Data("""
         {"id":"00000000-0000-0000-0000-000000000002","name":"サークル","kind":"club"}
         """.utf8))
