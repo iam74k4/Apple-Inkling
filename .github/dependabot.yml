@@ -16,7 +16,7 @@ version: 2
 # ここでは追えない。上げるときは手で、build.yml と release.yml を一緒に直す。
 #
 # PR の宛先は develop。既定のままだと main へ直接 PR が立ち、develop を経由する
-# ブランチ運用と食い違う（main へのマージは App Store への提出の合図になる）。
+# ブランチ運用と食い違う（main はリリースする版だけ）。
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"

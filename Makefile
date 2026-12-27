@@ -13,7 +13,7 @@
 #     make clean                生成物とビルドの残りを消す
 #
 #   リリース（release.mk）
-#     make version / check-version / archive / export-ipa / upload
+#     make version / check-version / check-tag / tag / archive / export-ipa / upload
 #
 # Inkling.xcodeproj は生成物で、コミットしない。設定は project.yml と Config/Base.xcconfig に書く。
 # xcodeproj を直接いじっても、次の make generate で消える。
@@ -134,6 +134,6 @@ clean:
 	rm -rf build $(PROJECT)
 	@echo "Cleaned."
 
-# リリース用のターゲット（version / check-version / archive / export-ipa / upload）。
+# リリース用のターゲット（version / check-version / check-tag / tag / archive / export-ipa / upload）。
 # 無くても開発用のターゲットは動くように、- を付けて読み込む。
 -include release.mk

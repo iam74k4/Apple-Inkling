@@ -112,7 +112,7 @@ jobs:
       # 提出物（Release・実機向け）を作る make archive と、その中のアーカイブの検査（アプリが
       # 入っているか＝SKIP_INSTALL、バージョンとビルド番号が Info.plist に反映されるか、
       # アイコンとウィジェットの拡張が入っているか、iCloud の知らせと共有の設定があるか）は、
-      # ここが無いと develop へのマージ後の release.yml（TestFlight）で初めて走る。
+      # ここが無いと、出すときの release.yml（TestFlight・審査）で初めて走る。
       #
       # 署名なし（ARCHIVE_SIGNING=NO）で、ASC_* も渡さないので Secrets は要らない
       # （release.mk の release-auth は 3 つとも無い状態を受け付ける）。提出物（release.yml）は開発用の
