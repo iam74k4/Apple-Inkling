@@ -2,13 +2,16 @@
 #
 #   make version                       いまの MARKETING_VERSION を表示する
 #   make check-version                 MARKETING_VERSION と CHANGELOG.md の先頭の見出しが一致するか確かめる
+#   make check-tag                     main の先頭にリリースのタグを打てるか確かめるだけ（何も打たない）
+#   make tag                           main の先頭に v<MARKETING_VERSION> を打って push する（App Store の審査に出る）
+#                                      連番か・版と CHANGELOG が合っているかを確かめ、打つ前に聞く。YES=1 で聞かない
 #   make archive [BUILD_NUMBER=123]    Release の .xcarchive を build/ に作る
 #                                      既定は署名あり。ARCHIVE_SIGNING=NO で署名なし（build.yml と make ci）、
 #                                      ARCHIVE_KEYCHAIN=… で署名に使うキーチェーンを指定する（release.yml）
 #   make export-ipa                    アーカイブから .ipa を書き出すだけ（送信しない。疎通確認用）
 #   make upload                        アーカイブを App Store Connect へ送る（本当に送信される）
 #                                      ビルド番号は make archive の BUILD_NUMBER で決まる（upload では変えられない）
-#                                      INTERNAL_BUILD=YES で送ると、TestFlight の社内テスト専用になる（develop へのマージの既定）
+#                                      INTERNAL_BUILD=YES で送ると、TestFlight の社内テスト専用になる（release.yml の mode=testflight の既定）
 #
 # 認証: 環境変数 ASC_API_KEY_ID / ASC_API_ISSUER_ID / ASC_API_KEY_PATH（.p8 のパス）が
 # 3 つとも揃っていれば App Store Connect API キーで認証する。1 つも無ければ、Xcode に
@@ -20,7 +23,7 @@
 # （診断画面・撮影用のデモ）の検査は持たない。
 #
 # 開発用のターゲット（generate / build / test / clean / open）は Makefile にある。
-# ここで同じ名前を定義すると後勝ちで黙って上書きされるので、ターゲットは上の 5 つ
+# ここで同じ名前を定義すると後勝ちで黙って上書きされるので、ターゲットは上の 7 つ
 # （と内部用の release-auth / release-args）だけにし、変数には RELEASE_ を付けて
 # 名前の衝突を避ける。
 
@@ -81,7 +84,7 @@ RELEASE_ENTITLEMENTS ?= \
 #
 # release.yml の送る前の照合は、いまは warn を渡している。署名ありのアーカイブ（証明書を取り込んで
 # ARCHIVE_SIGNING=YES）の経路を通す前に入れた歯止め（develop の実行ではビルド 103・201 で照合が通った）。error にすると、
-# 経路のどこかが食い違っていたときに、develop へマージするたびに TestFlight が止まる。所有者が mode=export を走らせ、
+# 経路のどこかが食い違っていたときに、TestFlight へ送るたびに止まる。所有者が mode=export を走らせ、
 # 照合が通ることを確かめたら、warn を外して error に戻す（docs/release-flow.md の「署名ありのアーカイブ」）。
 RELEASE_ENTITLEMENTS_CHECK ?= error
 
@@ -108,7 +111,7 @@ RELEASE_ENTITLEMENT_VALUES ?= \
 # testFlightInternalTestingOnly を true にした写しで書き出す。社内テスト専用のビルドは、審査にも外部テストにも
 # 出せない（Apple が受け付けない）。
 #
-# YES を渡すのは release.yml の develop へのマージ（と mode=testflight）だけ。main へのマージや
+# YES を渡すのは release.yml の mode=testflight だけ。版のタグの実行や
 # mode=submit / upload / export は NO（既定）のままにする。develop のビルドが、取り違えて審査に出ないようにするため。
 # リポジトリの Variable TESTFLIGHT_EXTERNAL が true のときは、develop のビルドも NO で送る（TestFlight の外部テストに
 # 回すため。要件 S-7）。そのときも、自動で App Store の審査に出すのは main の実行が送ったビルドだけ。
@@ -193,16 +196,24 @@ RELEASE_NOTIFICATIONS_CHECK = \
 # 3 つとも揃っているときだけ API キーの認証フラグを付ける。
 RELEASE_AUTH = $(if $(and $(ASC_API_KEY_ID),$(ASC_API_ISSUER_ID),$(ASC_API_KEY_PATH)),-authenticationKeyPath "$(ASC_API_KEY_PATH)" -authenticationKeyID "$(ASC_API_KEY_ID)" -authenticationKeyIssuerID "$(ASC_API_ISSUER_ID)")
 
-.PHONY: version check-version archive export-ipa upload release-auth release-args
+.PHONY: version check-version check-tag tag archive export-ipa upload release-auth release-args
 
-# バージョンの読み方は scripts/check-version.sh の 1 か所に寄せている。
+# 版の読み方・タグの打ち方・ビルド番号の付け方は、どのリポジトリでも同じ scripts/version.sh の 1 か所に寄せている。
 # CI（build / release / tag-release）もこれを呼ぶので、書式を変えても片方だけ
 # 読めなくなることがない。
 version:
-	@./scripts/check-version.sh --print
+	@./scripts/version.sh show
 
 check-version:
-	@./scripts/check-version.sh
+	@./scripts/version.sh files
+
+# リリースのタグは手で打たず、ここを通す。連番か、版と CHANGELOG がタグと合っているか、main の先頭かを確かめてから打つ。
+# release.yml も同じスクリプト（verify）を最初に通す。
+check-tag:
+	@./scripts/version.sh check
+
+tag:
+	@./scripts/version.sh tag $(if $(filter 1 YES yes,$(YES)),--yes)
 
 # 3 つのうち一部だけが入っていると、上の $(and) で認証フラグがまるごと落ち、
 # xcodebuild は Xcode のアカウントを探しにいって原因の分かりにくいエラーになる。先に止める。
@@ -276,7 +287,7 @@ archive: release-args check-version release-auth generate
 	@plist="$(RELEASE_ARCHIVE)/Info.plist"; \
 	ver=$$(/usr/libexec/PlistBuddy -c "Print :ApplicationProperties:CFBundleShortVersionString" "$$plist" 2>/dev/null); \
 	build=$$(/usr/libexec/PlistBuddy -c "Print :ApplicationProperties:CFBundleVersion" "$$plist" 2>/dev/null); \
-	want=$$(./scripts/check-version.sh --print); \
+	want=$$(./scripts/version.sh show); \
 	if [ -z "$$ver" ] || [ -z "$$build" ]; then \
 		echo "error: アーカイブにアプリが入っていません（$$plist に ApplicationProperties が無い）。アプリのターゲットの SKIP_INSTALL が NO か確かめてください。"; \
 		exit 1; \
@@ -397,7 +408,7 @@ export-ipa: release-auth
 # 送った時点で戻る。App Store Connect 側の処理（10 分〜1 時間）は待たない
 # （CI では release.yml の submit ジョブと beta-distribute ジョブが scripts/asc.py wait-build で待つ）。
 #
-# INTERNAL_BUILD=YES（develop へのマージ）は、testFlightInternalTestingOnly を true にした写しで送る。
+# INTERNAL_BUILD=YES（mode=testflight）は、testFlightInternalTestingOnly を true にした写しで送る。
 # develop のビルドが、審査や外部テストへ回らないようにするため（Apple が社内テスト専用のビルドを受け付けない）。
 # TESTFLIGHT_EXTERNAL=true のリポジトリでは、release.yml が develop のビルドも INTERNAL_BUILD=NO で送る。
 #

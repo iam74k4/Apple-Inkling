@@ -8,7 +8,7 @@
 #   --changelog <path>  読む CHANGELOG（既定: CHANGELOG.md）
 #
 # バージョンの正は xcconfig の 1 か所だけにしている。CI（build.yml）、提出（release.yml）、
-# タグ打ち（tag-release.yml）、make version がすべてここを通るので、読み方が 1 つに揃う。
+# タグ打ちは scripts/version.sh が担い、ここは version.sh から呼ばれて、リリースノートの字まで見る（scripts/version.conf の extra_check）。
 # 各所で別々に grep すると、書式を少し変えたときに片方だけ読めなくなる。
 #
 # 一致を確かめるのは、CHANGELOG の節がそのまま App Store のリリースノートと

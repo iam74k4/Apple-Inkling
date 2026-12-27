@@ -44,7 +44,7 @@
 	<true/>
 
 	<!--
-	  既定は、審査に出せるビルド（main へのマージ）。develop へのマージで送るビルドは、release.mk が
+	  既定は、審査に出せるビルド（版のタグ）。mode=testflight で送るビルドは、release.mk が
 	  INTERNAL_BUILD=YES で true にした写しを使い、TestFlight の社内テスト専用にする（審査にも外部テストにも出せない）。
 	-->
 	<key>testFlightInternalTestingOnly</key>
