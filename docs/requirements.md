@@ -146,7 +146,7 @@ R-7〜R-10・F-21 の画面の案は、Claude の Artifact「Inkling アイデ�
 ### 解除・通報・データ
 
 - T-18 解除すると、2人の端末と iCloud から全部の一枚が消える。解除の前に、残したい一枚を画像で保存できると伝える（F-11）
-- T-19 通報は CloudKit の公開データベースに Report を作る。運営は CloudKit Console で見る。Report の型は「作れるが読めない」にする（Security Roles で `_world` の Read を外し、`_icloud` は Create だけ。手順は README）。スキーマを本番に移す前に設定し、別のアカウントから読めないことと、運営が Console で読めることを確かめる
+- T-19 通報は CloudKit の公開データベースに Report を作る。運営は CloudKit Console で見る。Report の型は「作れるが読めない」にする（Security Roles で `_world` の Read を外し、`_icloud` は Create だけ。手順は docs/prototype.md）。スキーマを本番に移す前に設定し、別のアカウントから読めないことと、運営が Console で読めることを確かめる
 - T-20 アプリ独自のアカウントは作らない。計測は入れない
 - T-21 招待した人の iCloud がいっぱいなら、原因を画面に出す
 
