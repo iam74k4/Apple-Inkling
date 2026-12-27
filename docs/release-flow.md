@@ -57,7 +57,7 @@ PR: develop → main ─ merge commit でマージ ─▶ release.yml（submit�
 
 | 誰が | 何を |
 |---|---|
-| 自動（build.yml） | PR と push のたびに `make build`・`make build-tests`・`make test`（アプリのテストをシミュレータで）・`make check-version`・署名なしの `make archive`（提出物と同じ Release・実機向けの組み立てを、マージ前に一度通す。版・ビルド番号・アイコン・ウィジェットの拡張・iCloud の知らせと共有の設定がアプリに入っているかも見る） |
+| 自動（build.yml） | PR のたびに（マージの後の push では走らない） `make build`・`make build-tests`・`make test`（アプリのテストをシミュレータで）・`make check-version`・署名なしの `make archive`（提出物と同じ Release・実機向けの組み立てを、マージ前に一度通す。版・ビルド番号・アイコン・ウィジェットの拡張・iCloud の知らせと共有の設定がアプリに入っているかも見る） |
 | 自動（release.yml、develop へのマージ） | アーカイブ（開発用の証明書で署名）、エンタイトルメントの照合（送らずに書き出す。いまは抜けていても警告だけ）、クラウド署名、**TestFlight** へアップロード（既定は社内テスト専用。`TESTFLIGHT_EXTERNAL=true` なら外部テストにも回せる形）。`TESTFLIGHT_EXTERNAL_GROUP` があれば、処理を待って**外部テストのグループに足し、ベータ版 App Review に出す** |
 | 自動（release.yml、main へのマージ） | 上と同じアップロード（審査に出せる形）、処理待ち、バージョンの用意、リリースノート、**審査への提出** |
 | 自動（tag-release.yml） | 配信を検知し、配信されたビルドを作ったコミットにタグと GitHub Release を作成 |

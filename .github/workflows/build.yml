@@ -8,22 +8,17 @@ name: build
 # 来ないチェックを待ち続けて、どの PR もマージできなくなる。
 # 形は Apple-SaifuLog の build.yml に揃えている（Inkling に無いコアのパッケージ・String Catalog・UI テストの段は持たない）。
 
+# 走らせるのは PR だけ。main / develop への push（マージ）では走らせない。どちらのブランチも Ruleset で
+# PR と build が必須なので、マージの前に、マージした後の形（refs/pull/N/merge）で一度通っている。
+# マージのたびにもう一度走らせると、同じ中身の確認に macOS ランナーを二重に使う。
 on:
-  push:
-    branches: [main, develop]
   pull_request:
     branches: [main, develop]
 
-# PR は最新の push だけ見れば足りるので、ブランチ（ref）ごとのグループにして打ち切る。
-# main / develop への push は各コミットの結果を残したいので、コミット（SHA）ごとの
-# グループにして、打ち切りも置き換えも起きないようにする。
-# ref ごとのグループのままだと、cancel-in-progress: false でも、待っている実行は後から
-# 来た実行に置き換えられて取り消される（待機は 1 つまで）。続けてマージしたときに
-# 途中のマージコミットの build が走らず、統合ブランチに「ビルドが通るか確認されていない
-# コミット」が残る。
+# 最新の push だけ見れば足りるので、同じ PR の古い実行は打ち切る。
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
