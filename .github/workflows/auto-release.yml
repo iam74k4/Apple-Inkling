@@ -1,0 +1,82 @@
+name: auto-release
+
+# develop から main へのプルリクエストをマージすると、版のタグ（vX.Y.Z）を打ち、公開のワークフローを始める。
+#
+#   version … プルリクエストの間に、マージすると出る版を確かめる。版の上げ忘れ・番号の飛び・CHANGELOG とのずれはここで止まる
+#   release … マージのあとに、そのコミットへタグを打ち、scripts/version.conf の RELEASE_WORKFLOWS を main から始める
+#
+# GITHUB_TOKEN で打ったタグの push では、ほかのワークフローは動かない（GitHub の仕様）。そのため公開のワークフローは、
+# タグの push ではなく、ここから tag の入力を付けて始める。main の実行になるので、公開の鍵を持つ Environment で
+# 許すのは main だけでよく、作業ブランチのコミットに打ったタグからは鍵に触れない。
+#
+# scripts/version.sh tag で手で打ったタグの push でも、同じように公開を始める。
+# タグを打ったあとで止まったときは、この実行をやり直す（タグは打ち直さない）。
+#
+# このファイルはどのリポジトリでも同じ中身で、原本は Tool-AgentConfig の templates/auto-release.yml。
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, closed]
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions: {}
+
+concurrency:
+  group: auto-release-${{ github.event.pull_request.number || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    if: github.event_name == 'pull_request' && github.event.action != 'closed' && github.head_ref == 'develop'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: マージすると出る版を確かめる
+        run: ./scripts/version.sh next
+
+  release:
+    if: >-
+      github.event_name == 'push'
+      || (github.event.action == 'closed'
+        && github.event.pull_request.merged
+        && github.event.pull_request.head.ref == 'develop'
+        && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write # 公開のワークフローを始める
+      contents: write # タグと GitHub Release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
+          fetch-depth: 0
+
+      - name: 版のタグを打つ
+        id: tag
+        env:
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: ./scripts/version.sh auto
+
+      - name: 公開を始める
+        if: steps.tag.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          WORKFLOWS: ${{ steps.tag.outputs.workflows }}
+          GITHUB_RELEASE: ${{ steps.tag.outputs.github_release }}
+        run: |
+          for workflow in $WORKFLOWS; do
+            gh workflow run "$workflow" --ref main -f tag="$TAG"
+            echo "- $workflow を始めた（$TAG）" >> "$GITHUB_STEP_SUMMARY"
+          done
+          if [ "$GITHUB_RELEASE" = yes ] && ! gh release view "$TAG" > /dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --generate-notes
+          fi

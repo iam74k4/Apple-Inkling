@@ -3,7 +3,7 @@
 #   make version                       いまの MARKETING_VERSION を表示する
 #   make check-version                 MARKETING_VERSION と CHANGELOG.md の先頭の見出しが一致するか確かめる
 #   make check-tag                     main の先頭にリリースのタグを打てるか確かめるだけ（何も打たない）
-#   make tag                           main の先頭に v<MARKETING_VERSION> を打って push する（App Store の審査に出る）
+#   make tag                           main の先頭に v<MARKETING_VERSION> を打って push する（App Store の審査に出る。ふだんは auto-release.yml が打つ）
 #                                      連番か・版と CHANGELOG が合っているかを確かめ、打つ前に聞く。YES=1 で聞かない
 #   make archive [BUILD_NUMBER=123]    Release の .xcarchive を build/ に作る
 #                                      既定は署名あり。ARCHIVE_SIGNING=NO で署名なし（build.yml と make ci）、
@@ -111,7 +111,7 @@ RELEASE_ENTITLEMENT_VALUES ?= \
 # testFlightInternalTestingOnly を true にした写しで書き出す。社内テスト専用のビルドは、審査にも外部テストにも
 # 出せない（Apple が受け付けない）。
 #
-# YES を渡すのは release.yml の mode=testflight だけ。版のタグの実行や
+# YES を渡すのは release.yml の mode=testflight だけ。tag を付けた実行や
 # mode=submit / upload / export は NO（既定）のままにする。develop のビルドが、取り違えて審査に出ないようにするため。
 # リポジトリの Variable TESTFLIGHT_EXTERNAL が true のときは、develop のビルドも NO で送る（TestFlight の外部テストに
 # 回すため。要件 S-7）。そのときも、自動で App Store の審査に出すのは main の実行が送ったビルドだけ。

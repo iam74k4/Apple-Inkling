@@ -1,9 +1,9 @@
 name: release
 
-# 版のタグ（v<MARKETING_VERSION>）の push で App Store に出し、手動実行（mode=testflight）で TestFlight に出す（要件 T-22）。
-# develop や main へのマージだけでは何も走らない（macOS の実行を、出すときだけに使うため）。
-# タグは make tag（scripts/version.sh）で打つ。連番か、版と CHANGELOG が合っているかをそこで確かめ、
-# このワークフローも最初に同じ確認をする（手で打ったタグもここで止まる）。
+# App Store に出し（tag）、手動実行（mode=testflight）で TestFlight に出す（要件 T-22）。
+# develop から main へのプルリクエストをマージすると、auto-release.yml が版のタグ（v<MARKETING_VERSION>）を打ち、
+# tag の入力を付けてこのワークフローを main から始める。develop へのマージでは何も走らない。
+# 版が連番か、CHANGELOG と合っているかは、ここでも最初に確かめる。
 #
 #   mode=testflight … develop から手で走らせる。署名ありのアーカイブを作り、TestFlight の社内テスト専用
 #                     （testFlightInternalTestingOnly）で App Store Connect へ送る。審査には出さない（社内テスト専用の
@@ -12,12 +12,12 @@ name: release
 #                     TestFlight の外部テストにも回せる（Inkling はふたりで試すために使う。App Store の審査に出すのは、このときも版のタグだけ）
 #                     さらに Variable TESTFLIGHT_EXTERNAL_GROUP に外部テストのグループの名前を入れると、処理を待って
 #                     そのグループに足し、ベータ版 App Review に出す（外部テストのグループには自動配信が無いため）
-#   版のタグの push … 同じようにアーカイブを作って送り、処理を待って、バージョンにビルドを紐づけ、審査に出す
+#   tag             … 同じようにアーカイブを作って送り、処理を待って、バージョンにビルドを紐づけ、審査に出す
 #
 #   upload           … 開発用の証明書を一時キーチェーンに取り込んで署名ありのアーカイブを作り、クラウド署名で
 #                      書き出して App Store Connect へ送る（macOS ランナー）。送る前に、送らずに書き出して署名と
 #                      エンタイトルメントを確かめる（エンタイトルメントの抜けは、mode=export の照合が通るのを確かめるまでは警告だけ）
-#   submit           … 処理の終了を待ち、バージョンにビルドを紐づけ、審査に出す（Linux。版のタグの実行だけ）
+#   submit           … 処理の終了を待ち、バージョンにビルドを紐づけ、審査に出す（Linux。tag を付けた実行だけ）
 #   beta-distribute  … 処理の終了を待ち、外部テストのグループに足し、テスト内容を入れてベータ版 App Review に出す
 #                      （Linux。testflight で TESTFLIGHT_EXTERNAL=true、かつ TESTFLIGHT_EXTERNAL_GROUP があるときだけ）
 #
@@ -27,17 +27,18 @@ name: release
 # API キーの書き出しか証明書の取り込みの段階で落ちる（プロダクトには影響しない）。
 
 on:
-  push:
-    # vX.Y.Z だけ。v1.2.0-beta のようなタグでは走らせない。
-    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
-  # develop のビルドを TestFlight で試すためと、Secrets を直した後の再実行や疎通確認（mode=export）のために、手で回す。
-  # 走らせられるのは、Environment（release）の配備の設定が許すブランチとタグ（main・develop・v*）だけ。そのうえで、
-  # App Store へ出せるビルドを送る mode は、submit は版のタグから、upload は main からだけにする（upload ジョブの
-  # 「出す版かどうかを判定」で止め、submit ジョブも if で版のタグに限る）。
+  # tag は auto-release.yml が付ける。develop のビルドを TestFlight で試すためと、Secrets を直した後の再実行や疎通確認（mode=export）のために、手で回す。
+  # 走らせられるのは、Environment（release）の配備の設定が許すブランチ（main・develop）だけ。そのうえで、
+  # App Store へ出せるビルドを送る tag・submit・upload は main からだけにする（upload ジョブの「出す版かどうかを判定」で
+  # 止め、submit ジョブも if で main に限る）。
   workflow_dispatch:
     inputs:
+      tag:
+        description: "審査に出す版のタグ（vX.Y.Z。main から選ぶ）。空なら、下の mode のとおり"
+        type: string
+        default: ""
       mode:
-        description: "どこまでやるか（testflight: TestFlight へ送るだけ。develop から選ぶ / submit: 審査に出すまで。版のタグから選ぶ / upload: アップロードまで。main から選ぶ / export: 書き出すだけで送信しない）"
+        description: "どこまでやるか（testflight: TestFlight へ送るだけ。develop から選ぶ / submit: ASC_AUTO_SUBMIT が false でも、tag の版を審査に出す。main から選ぶ / upload: アップロードまで。main から選ぶ / export: 書き出すだけで送信しない）"
         type: choice
         options: [testflight, submit, upload, export]
         default: testflight
@@ -45,8 +46,8 @@ on:
 # アップロードを途中で打ち切ると App Store Connect に処理中のビルドが残るため、
 # 後続を待たせる（cancel はしない）。
 # queue: max にするのは、待っている実行を後から来た実行に置き換えさせないため。既定
-# （queue: single）では待機は 1 つまでで、タグの push の実行が待っているところへ手で
-# 実行（mode=testflight など）を掛けると、タグの実行が取り消されて、その版が提出されない。
+# （queue: single）では待機は 1 つまでで、審査に出す実行が待っているところへ手で
+# 実行（mode=testflight など）を掛けると、待っていた実行が取り消されて、その版が提出されない。
 concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
@@ -65,15 +66,16 @@ jobs:
     timeout-minutes: 60
     # App Store Connect の API キーは Environment（release）の Secrets に置く。
     # リポジトリ Secrets だと、どのブランチのどのワークフローからも読めてしまう。
-    # Environment 側で配備できるものを main・develop と v* のタグに限り、鍵に触れるのを、保護ルール（Ruleset で
-    # 直接 push できず、PR と build が必須）の掛かったブランチのコードと、版のタグを打ったコミットだけにする。
-    # 審査に出すのを版のタグに限っているのは Environment ではなくこのファイルの条件（下の「出す版かどうかを判定」と
-    # submit ジョブの if）で、その条件を develop で外されないことは develop の Ruleset に頼っている。タグは作業ブランチの
-    # コミットにも打てるので、v* のタグも Ruleset で守る（docs/release-flow.md の「一度だけの準備」の 3 と 6）。
+    # Environment 側で配備できるブランチを main・develop に限り、鍵に触れるのを、保護ルール（Ruleset で
+    # 直接 push できず、PR と build が必須）の掛かったブランチのコードだけにする。
+    # 審査に出すのを main に限っているのは Environment ではなくこのファイルの条件（下の「出す版かどうかを判定」と
+    # submit ジョブの if）で、その条件を develop で外されないことは develop の Ruleset に頼っている
+    # （docs/release-flow.md の「一度だけの準備」）。
     environment: release
     env:
-      # タグの push のときは inputs が空なので、ふだんのリリース（submit）として扱う。
-      MODE: ${{ inputs.mode || 'submit' }}
+      # tag があれば、mode が既定のままでも審査に出す（submit）。
+      MODE: ${{ inputs.tag != '' && 'submit' || inputs.mode }}
+      TAG: ${{ inputs.tag }}
       # 以下 3 つは build.yml と同じ値にする。CI で通ったものと提出物を同じ道具で作るため。
       DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
       XCODEGEN_VERSION: "2.46.0"
@@ -90,6 +92,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.tag || github.sha }}
           # 「この版はもう出したか」をタグの有無で判定するため、履歴とタグが全部要る。
           fetch-depth: 0
 
@@ -113,7 +116,7 @@ jobs:
               echo "::error::Variable TESTFLIGHT_EXTERNAL は true か false にしてください（いま: ${TESTFLIGHT_EXTERNAL}）。"
               exit 1 ;;
           esac
-          # develop のビルド（testflight）は、既定で社内テスト専用で送る。版のタグの push とほかの mode は、審査に出せる形で送る。
+          # develop のビルド（testflight）は、既定で社内テスト専用で送る。ほかの mode は、審査に出せる形で送る。
           # TESTFLIGHT_EXTERNAL=true なら、develop のビルドも印を付けずに送り、外部テストに回せるようにする（要件 S-7）。
           # 印が無いビルドは、App Store Connect の画面で版に手で紐づけると審査にも出せてしまう。自動で審査に出すのは
           # 版のタグの実行が送った番号のビルドだけ（submit ジョブの wait-build --build）なので、手で紐づけないことに頼る。
@@ -143,17 +146,21 @@ jobs:
             # 社内テスト専用のビルドは外部テストのグループに足せない。黙って何もしないと、届かない理由が分からない。
             echo "::warning::Variable TESTFLIGHT_EXTERNAL_GROUP（${TESTFLIGHT_EXTERNAL_GROUP}）は、TESTFLIGHT_EXTERNAL が true のときだけ効きます。いまは社内テスト専用で送るので、外部テストのグループには足しません。"
           fi
-          # App Store へ出せるビルド（審査に出せる形）を送れるのは、submit は版のタグから、upload は main からだけ。
+          # App Store へ出せるビルド（審査に出せる形）を送れるのは、main からだけ。
           # Environment（release）の配備の設定に develop を足したのは mode=testflight のためで、develop のビルドを審査に
           # 出せる形で送らせないため。
           case "$MODE" in
             submit)
-              if [ "$GITHUB_REF_TYPE" != tag ]; then
-                echo "::error::mode=submit は版のタグ（v${VERSION} など）からだけ走らせられます（いま: ${GITHUB_REF_NAME}）。審査に出すには make tag でタグを打ってください。develop のビルドを実機で確かめるなら mode=testflight を選んでください。"
+              if [ "$GITHUB_REF" != refs/heads/main ]; then
+                echo "::error::審査に出すのは main からだけです（いま: ${GITHUB_REF_NAME}）。develop のビルドを実機で確かめるなら、tag を空にして mode=testflight を選んでください。"
                 exit 1
               fi
-              # 形・main の履歴にあるか・版と CHANGELOG との一致・連番を確かめる。make tag と同じ確認。
-              ./scripts/version.sh verify "$GITHUB_REF_NAME" HEAD ;;
+              if [ -z "$TAG" ]; then
+                echo "::error::審査に出す版のタグを tag に入れてください（v${VERSION} など）。"
+                exit 1
+              fi
+              # 形・main の履歴にあるか・版と CHANGELOG との一致・連番を確かめる。タグを打つときと同じ確認。
+              ./scripts/version.sh verify "$TAG" HEAD ;;
             upload)
               if [ "$GITHUB_REF" != refs/heads/main ]; then
                 echo "::error::mode=upload は main からだけ走らせられます（いま: ${GITHUB_REF_NAME}）。develop のビルドを実機で確かめるなら mode=testflight を選んでください。"
@@ -503,12 +510,12 @@ jobs:
   # （macOS ランナーの枠を長く塞がない）。
   submit:
     needs: upload
-    # 審査に出すのは、版のタグ（v*）の実行で次のどちらかのとき。
-    #   - タグの push（ふだんのリリース）。リポジトリ変数 ASC_AUTO_SUBMIT が 'false' なら出さない
+    # 審査に出すのは、main から tag を付けた実行で次のどちらかのとき。
+    #   - auto-release.yml が始めたとき（ふだんのリリース）。リポジトリ変数 ASC_AUTO_SUBMIT が 'false' なら出さない
     #   - 手動実行で mode=submit を選んだとき。明示的な指示なので ASC_AUTO_SUBMIT は見ない
     #     （ASC_AUTO_SUBMIT=false で上げたビルドを確かめたあと、手で出すため）
-    # ブランチ（main・develop など）の実行からは審査に出さない（github.ref で明示する）。Environment（release）の配備の
-    # 設定は main と develop も許すので、Environment だけでは版のタグに絞れないため。この条件は走らせる
+    # develop の実行からは審査に出さない（github.ref で明示する）。Environment（release）の配備の
+    # 設定は develop も許すので、Environment だけでは main に絞れないため。この条件は走らせる
     # ブランチ側のこのファイルにあるので、develop で外されないことは develop の Ruleset に頼っている。mode=testflight は
     # 下の条件のどれにも当たらず、このジョブは走らない（社内テスト専用のビルドは、そもそも審査に出せない。
     # TESTFLIGHT_EXTERNAL=true で印を付けずに送ったビルドも、ここを通らないので App Store の審査には出ない。
@@ -517,9 +524,9 @@ jobs:
     # Variables しか読めない。ASC_AUTO_SUBMIT を Environment 側に置くと効かない。
     if: >-
       needs.upload.outputs.uploaded == 'true' &&
-      startsWith(github.ref, 'refs/tags/v') &&
-      ((github.event_name == 'push' && vars.ASC_AUTO_SUBMIT != 'false') ||
-      (github.event_name == 'workflow_dispatch' && inputs.mode == 'submit'))
+      github.ref == 'refs/heads/main' &&
+      inputs.tag != '' &&
+      (inputs.mode == 'submit' || vars.ASC_AUTO_SUBMIT != 'false')
     runs-on: ubuntu-24.04
     # upload と同じ API キーを使う。
     environment: release
@@ -527,6 +534,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:

@@ -2,7 +2,7 @@ name: tag-release
 
 # 配信が始まった版の GitHub Release を作る。
 #
-# 版のタグ（v<version>）は審査に出すときに make tag で打ち、release.yml がそれを合図に提出する。タグは「審査に出した版」の
+# 版のタグ（v<version>）は main へのマージで auto-release.yml が打ち、続けて release.yml が審査に出す。タグは「審査に出した版」の
 # 印で、世に出たとは限らない（リジェクトされて配信されない版もある）。世に出たことの印は GitHub Release のほうで、
 # ここで配信を確かめてから作る。
 #
@@ -14,7 +14,7 @@ name: tag-release
 # 版を上げて main へマージしても、前の版が配信されればその版の Release ができる。リジェクトされた版には、
 # タグだけが残り、Release は作られない。
 #
-# タグはここでは打たない。配信中の版にタグが無いのは、make tag を通さずに App Store Connect の Web から出したときか、
+# タグはここでは打たない。配信中の版にタグが無いのは、auto-release.yml を通さずに App Store Connect の Web から出したときか、
 # Web で版番号を変えて出したときで、どのコミットかを機械では決められないので、止めて人に任せる。
 #
 # ジョブを 2 つに分けている。
@@ -153,7 +153,7 @@ jobs:
             exit 0
           fi
           if ! git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
-            echo "::error::配信中の v${VERSION} にタグがありません（make tag を通さずに Web から出したか、Web で版番号を変えて出した）。配信されたビルドを作ったコミットを確かめて、手で v${VERSION} のタグを打ってください（docs/release-flow.md の「うまくいかないとき」）。"
+            echo "::error::配信中の v${VERSION} にタグがありません（auto-release.yml を通さずに Web から出したか、Web で版番号を変えて出した）。配信されたビルドを作ったコミットを確かめて、手で v${VERSION} のタグを打ってください（docs/release-flow.md の「うまくいかないとき」）。"
             exit 1
           fi
           echo "todo=true" >> "$GITHUB_OUTPUT"
