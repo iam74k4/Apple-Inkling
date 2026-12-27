@@ -8,6 +8,8 @@
 #   ./scripts/version.sh tag [--yes]            リリースするブランチの先頭に vX.Y.Z を打って push する
 #   ./scripts/version.sh verify <タグ> [コミット] そのタグでリリースしてよいか確かめる（CI。既定は HEAD）
 #   ./scripts/version.sh at-tag                 いまのコミットが、その版のタグか確かめる（手元で公開する前）
+#   ./scripts/version.sh next                   リリースのプルリクエストで、マージすると出る版を確かめる（CI）
+#   ./scripts/version.sh auto                   いまのコミットの版にタグが無ければ打つ（CI。auto-release.yml が呼ぶ）
 #
 # 決まり:
 #   - 版は X.Y.Z。公開（審査に出す・配る・本番に出す）のときだけ上げる。テスト配布ではビルド番号だけが変わる
@@ -30,12 +32,15 @@ VERSION_FILES=            # 版を書いているファイル（空白区切り�
 CHANGELOGS=               # 先頭の版の見出しが、版と同じか確かめる CHANGELOG（空白区切り）
 BASELINE=                 # タグを打たずに進んだ最後の版。連番はここから数える
 NOTE=                     # タグを push すると何が起きるか（打つ前に見せる）
+RELEASE_WORKFLOWS=        # タグのあとに auto-release.yml が始める公開のワークフロー（空白区切り。tag の入力を持つもの）
+GITHUB_RELEASE=           # yes なら、auto-release.yml が GitHub Release も作る（公開のワークフローが無いリポジトリ）
+AUTO_RELEASE=yes          # no の間は、マージしてもタグを打たない（初回のリリースの準備が済むまで）
 # extra_check <フォルダ>   そのリポジトリだけの確認。フォルダには、タグを打つコミットの VERSION_FILES と CHANGELOGS がある
 # shellcheck source=/dev/null
 . scripts/version.conf
 
 usage() {
-  echo "usage: version.sh show | files | build-number | check | tag [--yes] | verify <vX.Y.Z> [<commit>] | at-tag" >&2
+  echo "usage: version.sh show | files | build-number | check | tag [--yes] | verify <vX.Y.Z> [<commit>] | at-tag | next | auto" >&2
   exit 2
 }
 
@@ -140,6 +145,23 @@ next_versions() {
   echo "$1" | awk -F. '{ printf "%d.%d.%d %d.%d.0 %d.0.0\n", $1, $2, $3 + 1, $1, $2 + 1, $1 + 1 }'
 }
 
+# 版 version（タグ tag）が、直前の版の次の番号か。先に load_versions を呼ぶ。
+check_sequence() {
+  # 自分自身（CI では、push されたこのタグがもう origin にある）は除いて比べる。
+  latest=$(grep -Fxv "$version" "$work/versions" | tail -n 1 || true)
+  if [ -z "$latest" ]; then
+    echo "OK: 最初のリリースです（${tag}）。"
+    return
+  fi
+  for next in $(next_versions "$latest"); do
+    if [ "$next" = "$version" ]; then
+      echo "OK: ${latest} の次の番号です（${tag}）。"
+      return
+    fi
+  done
+  fail "${tag} は連番になっていません。直前の版は ${latest} なので、次は $(next_versions "$latest" | sed 's/^/v/; s/ /・v/g') のどれかです。"
+}
+
 # タグ $1 でコミット $2（SHA）をリリースしてよいか。
 verify() {
   tag=$1
@@ -158,19 +180,17 @@ verify() {
   [ "v$version" = "$tag" ] || fail "タグ ${tag} と、書かれている版（${version}）が食い違っています。"
 
   load_versions
-  # 自分自身（CI では、push されたこのタグがもう origin にある）は除いて比べる。
-  latest=$(grep -Fxv "$version" "$work/versions" | tail -n 1 || true)
-  if [ -z "$latest" ]; then
-    echo "OK: 最初のリリースです（${tag}）。"
-    return
+  check_sequence
+}
+
+# タグ $1 をコミット $2 に打って push する。
+push_tag() {
+  git tag -a "$1" "$2" -m "$NAME $1"
+  if ! git push origin "refs/tags/$1"; then
+    # 手元にだけ残すと、次に打つときの邪魔になる。
+    git tag -d "$1" > /dev/null
+    fail "$1 を push できませんでした（手元のタグは消しました）。"
   fi
-  for next in $(next_versions "$latest"); do
-    if [ "$next" = "$version" ]; then
-      echo "OK: ${latest} の次の番号です（${tag}）。"
-      return
-    fi
-  done
-  fail "${tag} は連番になっていません。直前の版は ${latest} なので、次は $(next_versions "$latest" | sed 's/^/v/; s/ /・v/g') のどれかです。"
 }
 
 # リリースするブランチの先頭に打つタグを決めて確かめる。tag・version・sha を残す。
@@ -245,13 +265,54 @@ case "$command" in
       read -r answer
       [ "$answer" = "$version" ] || fail "取りやめました（タグは打っていません）。"
     fi
-    git tag -a "$tag" "$sha" -m "$NAME $tag"
-    if ! git push origin "refs/tags/$tag"; then
-      # 手元にだけ残すと、次に打つときの邪魔になる。
-      git tag -d "$tag" > /dev/null
-      fail "${tag} を push できませんでした（手元のタグは消しました）。"
-    fi
+    push_tag "$tag" "$sha"
     echo "${tag} を打ちました。次の変更を入れる前に、版を次の番号へ上げてください。"
+    ;;
+  next)
+    [ $# -eq 0 ] || usage
+    check_files .
+    tag=v$version
+    if [ "$AUTO_RELEASE" = no ]; then
+      echo "version.conf が AUTO_RELEASE=no なので、${BRANCH} へマージしても ${tag} は打ちません。"
+      exit 0
+    fi
+    load_versions
+    if grep -Fxq "$version" "$work/tagged"; then
+      fail "${tag} はリリース済み（タグあり）です。版を次の番号に上げてください（$(echo "$VERSION_FILES $CHANGELOGS" | sed 's/ *$//; s/  */・/g')）。"
+    fi
+    check_sequence
+    echo "${BRANCH} へマージすると ${tag} を打ちます。${NOTE}"
+    ;;
+  auto)
+    [ $# -eq 0 ] || usage
+    sha=$(git rev-parse HEAD)
+    extract "$sha"
+    check_files "$work/tree"
+    load_versions
+    tag=v$version
+    if grep -Fxq "$version" "$work/tagged"; then
+      # 注釈付きのタグは、^{} の行が指すコミット。
+      git ls-remote --tags origin "$tag" "$tag^{}" > "$work/refs" || fail "origin のタグを読めませんでした。"
+      if [ "$(tail -n 1 "$work/refs" | cut -f 1)" != "$sha" ]; then
+        echo "${GITHUB_ACTIONS:+::warning title=version::}${tag} はリリース済み（タグあり）です。版が上がっていないので、何も出しません。"
+        exit 0
+      fi
+      # 手で打ったタグと、公開を始める前に落ちた実行のやり直し。
+      verify "$tag" "$sha"
+      echo "${tag} はこのコミットにあります。公開を始めます。"
+    elif [ "$AUTO_RELEASE" = no ]; then
+      echo "version.conf が AUTO_RELEASE=no なので、${tag} は打ちません。"
+      exit 0
+    else
+      verify "$tag" "$sha"
+      push_tag "$tag" "$sha"
+      echo "${tag} を打ちました。${NOTE}"
+    fi
+    [ -z "${GITHUB_OUTPUT:-}" ] || {
+      echo "tag=$tag"
+      echo "workflows=$RELEASE_WORKFLOWS"
+      echo "github_release=$GITHUB_RELEASE"
+    } >> "$GITHUB_OUTPUT"
     ;;
   *) usage ;;
 esac
