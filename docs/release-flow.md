@@ -226,7 +226,7 @@ TestFlight と App Store のビルドは、iCloud の**本番の環境（Product
 CloudKit も本番の環境につなぐ）。手元の Xcode から入れたビルドは開発用の環境（Development）なので、**本番へ移すまで、TestFlight では送り合えない**。
 
 1. CloudKit Console（icloud.developer.apple.com）で `iCloud.com.iam74k4.Inkling` を開く
-2. README の「[本番に移す前に（CloudKit Console）](../README.md#本番に移す前にcloudkit-console)」の手順で、`Report` を「作れるが読めない」にする（要件 T-19）
+2. 「[本番に移す前に（CloudKit Console）](prototype.md#本番に移す前にcloudkit-console)」の手順で、`Report` を「作れるが読めない」にする（要件 T-19）
 3. **Deploy Schema Changes** で本番へ移す。移したあとで開発用の環境に型や欄を足したら、もう一度移す（足した版を TestFlight に送る前に）
 
 ---

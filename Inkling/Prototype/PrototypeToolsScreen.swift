@@ -59,7 +59,7 @@ struct PrototypeToolsScreen: View {
             } header: {
                 Text("ウィジェットのプッシュのトークン")
             } footer: {
-                Text("Mac で scripts/send-widget-push.swift に渡します。手順は README にあります。")
+                Text("Mac で scripts/send-widget-push.swift に渡します。手順は docs/prototype.md にあります。")
             }
 
             Section("ウィジェットの絵の枠（測った寸法）") {
